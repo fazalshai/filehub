@@ -8,6 +8,7 @@ require("dotenv").config();
 
 const {
   SUPPORTED_TYPE_POLICY,
+  MAX_TEXT_SHARE_BYTES,
   generateRetrievalCode,
   generateHighEntropyToken,
   hashToken,
@@ -160,6 +161,7 @@ const uploadMiddleware = multer({
 const lookupRateMap = new Map();
 const loginRateMap = new Map();
 const rewardsRateMap = new Map();
+const createRateMap = new Map();
 
 function checkRateLimit(map, key, maxRequests, windowMs) {
   const now = Date.now();
@@ -286,11 +288,17 @@ async function incrementDailyStats(date, increments) {
 }
 
 // ===== STORAGE HELPERS (PRIVATE OBJECTS + BOUNDED SIGNED URLS) =====
+// In-memory storage buffer map used strictly in local/test runs when Firebase Storage bucket is null
+const mockStorageBuffers = new Map();
+
 async function uploadToFirebasePrivate(file, transferId, fileId, inspection) {
   const storagePath = `uploads/${transferId}/${fileId}${inspection.extension}`;
 
   if (!bucket) {
     // Local / test fallback when Firebase is not configured
+    if (Buffer.isBuffer(file.buffer)) {
+      mockStorageBuffers.set(storagePath, Buffer.from(file.buffer));
+    }
     return {
       fileId,
       name: inspection.sanitizedName,
@@ -342,6 +350,17 @@ async function uploadToFirebasePrivate(file, transferId, fileId, inspection) {
   });
 }
 
+async function readStoredObjectBuffer(fileObj) {
+  if (!fileObj || fileObj.storageDeleted || !fileObj.storagePath) {
+    return null;
+  }
+  if (!bucket) {
+    return mockStorageBuffers.get(fileObj.storagePath) || null;
+  }
+  const [buf] = await bucket.file(fileObj.storagePath).download();
+  return buf;
+}
+
 async function generateBoundedDownloadUrl(fileObj, expiresAtDate, forceDownload = false) {
   const now = Date.now();
   const maxWindowMs = 10 * 60 * 1000; // Max 10 minutes per signed link
@@ -384,7 +403,12 @@ async function generateBoundedDownloadUrl(fileObj, expiresAtDate, forceDownload 
 
 async function deleteFromFirebase(files) {
   if (!Array.isArray(files) || files.length === 0) return { ok: true, errors: [] };
-  if (!bucket) return { ok: true, errors: [] };
+  if (!bucket) {
+    for (const f of files) {
+      if (f && f.storagePath) mockStorageBuffers.delete(f.storagePath);
+    }
+    return { ok: true, errors: [] };
+  }
 
   const errors = [];
   await Promise.all(
@@ -560,6 +584,7 @@ function normalizeTransferForAdmin(doc, includeFileNames = true) {
   return {
     id: String(doc._id),
     transferId: doc.transferId || String(doc._id),
+    type: doc.type || "file",
     code: doc.code || null,
     revokedCode: doc.revokedCode || null,
     transferType: doc.transferType || "anonymous",
@@ -800,6 +825,12 @@ async function scoreUploadForParticipant({
   now = new Date(),
 }) {
   if (!participant) return;
+  if (uploadDoc && uploadDoc.type === "text") {
+    uploadDoc.qualifiesForUploadPoints = false;
+    uploadDoc.uploadPointsAwarded = 0;
+    uploadDoc.uploadDisqualifyReason = "text_shares_not_eligible_for_rewards";
+    return;
+  }
 
   participant.rawSuccessfulTransfers = (participant.rawSuccessfulTransfers || 0) + 1;
   participant.rawFilesUploaded =
@@ -973,6 +1004,7 @@ app.get("/api/policy", (req, res) => {
   res.json({
     maxFilesPerTransfer: SUPPORTED_TYPE_POLICY.maxFilesPerTransfer,
     maxTotalBytes: SUPPORTED_TYPE_POLICY.maxTotalBytes,
+    maxTextShareBytes: MAX_TEXT_SHARE_BYTES,
     defaultExpiryHours: FILE_TTL_HOURS,
     operationalHistoryRetentionDays: OPERATIONAL_HISTORY_RETENTION_DAYS,
     allowedExtensions: Array.from(SUPPORTED_TYPE_POLICY.allowedExtensions),
@@ -1018,8 +1050,213 @@ app.post("/api/uploads/telemetry", async (req, res) => {
   }
 });
 
+// Create a plain-text share (Stored privately as text/plain; charset=utf-8 .txt object; earns 0 Rewards points)
+app.post("/api/text-shares", async (req, res) => {
+  const now = new Date();
+  const clientKey = getClientRateKey(req);
+  const rate = checkRateLimit(createRateMap, `create:${clientKey}`, 20, 60 * 1000);
+  if (!rate.allowed) {
+    return res.status(429).json({
+      error: "Too many share creations from your network. Please wait a minute and try again.",
+    });
+  }
+
+  try {
+    const rawEventId =
+      req.headers["x-event-id"] || (req.body && req.body.eventId)
+        ? String(req.headers["x-event-id"] || req.body.eventId)
+            .trim()
+            .slice(0, 100)
+        : null;
+
+    if (rawEventId) {
+      const existing = await Upload.findOne({ eventId: rawEventId });
+      if (existing) {
+        return res.status(200).json({
+          message: "Text share created (idempotent replay)",
+          idempotentReplay: true,
+          type: existing.type || "text",
+          transferId: existing.transferId,
+          code: existing.code,
+          createdAt: new Date(existing.date).toISOString(),
+          expiresAt: existing.expiresAt ? new Date(existing.expiresAt).toISOString() : null,
+          status: existing.status,
+          scanStatus: existing.scanStatus,
+          fileCount: existing.fileCount,
+          totalBytes: existing.size,
+          files: (existing.files || []).map((f, idx) => ({
+            index: idx,
+            fileId: f.fileId,
+            name: f.name,
+            size: f.size,
+            type: f.type,
+            extension: f.extension,
+            scanStatus: f.scanStatus,
+          })),
+        });
+      }
+    }
+
+    const body = req.body || {};
+    if (body.termsAccepted === false || body.termsAccepted === "false") {
+      return res.status(400).json({
+        error: "You must accept the Terms, Privacy Notice, and monitoring agreement before sharing.",
+      });
+    }
+
+    const rawText = typeof body.text === "string" ? body.text : "";
+    if (!rawText || rawText.trim().length === 0) {
+      return res.status(400).json({ error: "Please paste or enter text to share." });
+    }
+
+    const textBuffer = Buffer.from(rawText, "utf8");
+    if (textBuffer.length > MAX_TEXT_SHARE_BYTES) {
+      await incrementDailyStats(now, { uploadAttempts: 1, uploadsFailedOrCancelled: 1 });
+      return res.status(413).json({
+        error: `Text exceeds the ${Math.round(MAX_TEXT_SHARE_BYTES / 1024)} KB UTF-8 limit.`,
+        maxBytes: MAX_TEXT_SHARE_BYTES,
+      });
+    }
+
+    await incrementDailyStats(now, { uploadAttempts: 1 });
+
+    let code = generateRetrievalCode();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const existing = await Upload.findOne({ code, status: "available" });
+      if (!existing) break;
+      code = generateRetrievalCode();
+    }
+
+    const transferId = `tr_${generateHighEntropyToken(12)}`;
+    const shareToken = generateHighEntropyToken(24);
+    const revokeToken = generateHighEntropyToken(24);
+    const expiresAt = FILE_TTL_HOURS
+      ? new Date(now.getTime() + FILE_TTL_HOURS * 3600 * 1000)
+      : null;
+
+    const rawLabel = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+    const baseTxtName = rawLabel
+      ? sanitizeFilename(rawLabel.replace(/\.txt$/i, "")).slice(0, 60)
+      : "shared-note";
+    const fileName = `${baseTxtName || "shared-note"}.txt`;
+    const fileId = `f_1_${generateHighEntropyToken(6)}`;
+
+    const storedFile = await uploadToFirebasePrivate(
+      {
+        size: textBuffer.length,
+        mimetype: "text/plain; charset=utf-8",
+        buffer: textBuffer,
+      },
+      transferId,
+      fileId,
+      {
+        sanitizedName: fileName,
+        extension: ".txt",
+        scanStatus: "passed",
+        forceAttachment: true,
+      }
+    );
+
+    const finalFileData = [{ ...storedFile, code, forceAttachment: true }];
+
+    const clientGeo = {
+      city: typeof body.city === "string" ? body.city : "",
+      region: typeof body.region === "string" ? body.region : "",
+      countryCode: typeof body.countryCode === "string" ? body.countryCode : "",
+      countryName: typeof body.countryName === "string" ? body.countryName : "",
+    };
+    const locInfo = resolveRequestLocation(req, clientGeo);
+    const sessionHash = extractSessionHash(req);
+    const ipDailyHash = extractIpDailyHash(req);
+
+    const newUpload = new Upload({
+      transferId,
+      eventId: rawEventId,
+      type: "text",
+      transferType: "anonymous",
+      name: rawLabel || "",
+      code,
+      codeHash: hashToken(code),
+      shareTokenHash: hashToken(shareToken),
+      revokeTokenHash: hashToken(revokeToken),
+      files: finalFileData,
+      fileCount: 1,
+      size: textBuffer.length,
+      status: "available",
+      scanStatus: "passed",
+      date: now,
+      expiresAt,
+      city: locInfo.city,
+      region: locInfo.region,
+      countryCode: locInfo.countryCode,
+      countryName: locInfo.countryName,
+      locationSource: locInfo.locationSource,
+      locationStatus: locInfo.locationStatus,
+      deviceCategory: locInfo.deviceCategory,
+      location: locInfo.locationDisplay,
+      participantId: null, // Text shares earn NO Rewards points
+      campaignId: null,
+      qualifiesForUploadPoints: false,
+      uploadPointsAwarded: 0,
+      uploadDisqualifyReason: "text_shares_not_eligible_for_rewards",
+      uploaderSessionHash: sessionHash,
+      uploaderIpHash: ipDailyHash,
+      uploaderIp: clientKey,
+      uploaderUserAgent: String((req.headers && req.headers["user-agent"]) || "").slice(0, 200),
+      termsAccepted: true,
+      termsAcceptedAt: now,
+      termsVersion: "2026-11-25",
+    });
+
+    await newUpload.save();
+
+    await incrementDailyStats(now, {
+      transfersCreated: 1,
+      filesUploaded: 1,
+      bytesUploaded: textBuffer.length,
+    });
+
+    return res.status(201).json({
+      message: "Text share created",
+      type: "text",
+      transferId,
+      code,
+      shareToken,
+      revokeToken,
+      createdAt: now.toISOString(),
+      expiresAt: expiresAt ? expiresAt.toISOString() : null,
+      status: "available",
+      scanStatus: "passed",
+      fileCount: 1,
+      totalBytes: textBuffer.length,
+      qualifiesForUploadPoints: false,
+      uploadPointsAwarded: 0,
+      files: finalFileData.map((f, idx) => ({
+        index: idx,
+        fileId: f.fileId,
+        name: f.name,
+        size: f.size,
+        type: f.type,
+        extension: f.extension,
+        scanStatus: f.scanStatus,
+      })),
+    });
+  } catch (error) {
+    console.error("Text share create error:", error);
+    await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
+    return res.status(500).json({ error: "Failed to create text share" });
+  }
+});
+
 // Create new upload (Multipart/Form-Data)
 app.post("/api/uploads", (req, res) => {
+  const clientKey = getClientRateKey(req);
+  const createRate = checkRateLimit(createRateMap, `create:${clientKey}`, 30, 60 * 1000);
+  if (!createRate.allowed) {
+    return res.status(429).json({
+      error: "Too many upload requests from your network. Please wait a minute and try again.",
+    });
+  }
   uploadMiddleware.array("files", SUPPORTED_TYPE_POLICY.maxFilesPerTransfer)(
     req,
     res,
@@ -1423,15 +1660,22 @@ app.get("/api/uploads/:identifier", async (req, res) => {
       await incrementDailyStats(now, { retrievalsSucceeded: 1 });
 
       const authIdentifier = tokenParam || identifier;
+      const shareType = uploadData.type === "text" ? "text" : "file";
 
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
       return res.json({
         transferId: uploadData.transferId || String(uploadData._id),
-        name: uploadData.name || "Untitled transfer",
+        type: shareType,
+        name: uploadData.name || (shareType === "text" ? "Shared text" : "Untitled transfer"),
         status: "available",
         scanStatus: uploadData.scanStatus || "passed",
         createdAt: new Date(uploadData.date).toISOString(),
         expiresAt: computedExpiresAt ? computedExpiresAt.toISOString() : null,
         fileCount: uploadData.files?.length || 0,
+        rawEndpoint:
+          shareType === "text"
+            ? `/api/uploads/${encodeURIComponent(authIdentifier)}/raw`
+            : null,
         files: (uploadData.files || []).map((f, index) => ({
           index,
           fileId: f.fileId || `file_${index + 1}`,
@@ -1572,6 +1816,77 @@ app.post("/api/uploads/:identifier/bundle-event", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ error: "Failed to record bundle download event" });
+  }
+});
+
+// Raw text share endpoint (Always serves Content-Type: text/plain; charset=utf-8, attachment, nosniff, and noindex)
+app.all("/api/uploads/:identifier/raw", async (req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return res.status(405).json({ error: "Method not allowed" });
+  }
+  try {
+    const clientKey = getClientRateKey(req);
+    const rate = checkRateLimit(lookupRateMap, clientKey, 40, 60 * 1000);
+    if (!rate.allowed) {
+      return res.status(429).json({ message: "Too many retrieval attempts. Please wait a minute." });
+    }
+
+    const identifier = String(req.params.identifier || "").trim();
+    const now = new Date();
+
+    let uploadData = null;
+    if (/^\d{6}$/.test(identifier)) {
+      uploadData = await Upload.findOne({ code: identifier });
+    } else if (identifier.length >= 16) {
+      uploadData = await Upload.findOne({ shareTokenHash: hashToken(identifier) });
+    }
+
+    if (!uploadData || uploadData.type !== "text") {
+      return res.status(404).json({ message: "Text share not found or expired." });
+    }
+
+    const targetFile = Array.isArray(uploadData.files) ? uploadData.files[0] : null;
+    const computedExpiresAt = uploadData.expiresAt ? new Date(uploadData.expiresAt) : null;
+    if (
+      !targetFile ||
+      uploadData.status !== "available" ||
+      (computedExpiresAt && computedExpiresAt <= now) ||
+      uploadData.storageDeletedAt ||
+      targetFile.storageDeleted
+    ) {
+      return res.status(410).json({ message: "This text share has been removed." });
+    }
+
+    const buf = await readStoredObjectBuffer(targetFile);
+    if (!buf) {
+      return res.status(410).json({ message: "Text share content is no longer available." });
+    }
+
+    const safeTxtName = sanitizeFilename(targetFile.name || "shared-note.txt").replace(/"/g, "");
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeTxtName}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.setHeader("Cache-Control", "private, no-store");
+
+    if (req.method === "HEAD") {
+      return res.status(200).end();
+    }
+
+    if (req.query.download === "true") {
+      uploadData.downloadRequestCount = (uploadData.downloadRequestCount || 0) + 1;
+      uploadData.downloadServedCount = (uploadData.downloadServedCount || 0) + 1;
+      targetFile.downloadRequests = (targetFile.downloadRequests || 0) + 1;
+      targetFile.observedDeliveries = (targetFile.observedDeliveries || 0) + 1;
+      targetFile.lastActivityAt = now;
+      await uploadData.save();
+      await incrementDailyStats(now, { downloadsRequested: 1, downloadsServed: 1 });
+    }
+
+    return res.status(200).send(buf);
+  } catch (error) {
+    console.error("Raw text retrieval error:", error);
+    return res.status(500).json({ error: "Unable to read text share" });
   }
 });
 
@@ -1727,7 +2042,9 @@ app.all("/api/uploads/:identifier/files/:fileIndex/download", async (req, res) =
               }
 
               const activeCampaign = await getActiveOrDefaultProgram(now);
-              if (
+              if (uploadData.type === "text") {
+                disqualifyReason = "text_shares_not_eligible_for_rewards";
+              } else if (
                 !activeCampaign ||
                 activeCampaign.campaignId !== ownerParticipant.campaignId ||
                 ownerParticipant.fraudStatus === "disqualified"
@@ -1813,14 +2130,32 @@ app.all("/api/uploads/:identifier/files/:fileIndex/download", async (req, res) =
     }
 
     if (req.method === "HEAD") {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
       return res.status(200).end();
     }
 
+    if (uploadData.type === "text" && req.query.json !== "true") {
+      const rawBuf = await readStoredObjectBuffer(targetFile);
+      if (rawBuf !== null) {
+        const safeTxtName = sanitizeFilename(targetFile.name || "shared-note.txt").replace(/"/g, "");
+        res.setHeader("Content-Type", "text/plain; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeTxtName}"`);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("X-Robots-Tag", "noindex, nofollow");
+        res.setHeader("Cache-Control", "private, no-store");
+        return res.status(200).send(rawBuf);
+      }
+    }
+
     if (req.query.json === "true") {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
       return res.json({
-        downloadUrl: signedUrl,
+        downloadUrl:
+          uploadData.type === "text" && !bucket
+            ? `/api/uploads/${encodeURIComponent(identifier)}/raw?download=true`
+            : signedUrl,
         fileName: sanitizeFilename(targetFile.name),
-        forceAttachment,
+        forceAttachment: uploadData.type === "text" ? true : forceAttachment,
         expiresAt: computedExpiresAt ? computedExpiresAt.toISOString() : null,
         deliveryArchitecture: bucket ? "signed_object_storage_url" : "application_stream",
         completionMeasurementNote: bucket
@@ -2636,6 +2971,12 @@ app.post(
         false
       );
 
+      let textContent = null;
+      if (uploadData.type === "text") {
+        const buf = await readStoredObjectBuffer(targetFile);
+        if (buf) textContent = buf.toString("utf8");
+      }
+
       await recordAuditLog({
         actor: req.adminUser.username,
         role: req.adminUser.role,
@@ -2647,6 +2988,8 @@ app.post(
       });
 
       res.json({
+        type: uploadData.type || "file",
+        textContent,
         downloadUrl: signedUrl,
         expiresInSeconds: 900,
       });
@@ -3348,6 +3691,12 @@ app.post("/api/rewards/claim-transfer", async (req, res) => {
     if (!uploadDoc) {
       return res.status(404).json({
         error: "Transfer not found or ownership token does not match.",
+      });
+    }
+
+    if (uploadDoc.type === "text") {
+      return res.status(400).json({
+        error: "Text shares are not eligible for Fylshare Rewards points.",
       });
     }
 

@@ -1148,3 +1148,269 @@ test("12. Bounded scoring, caps, self-download exclusion, duplicate structure fl
   assert.equal(effReport.postRewardRetention.costPerRetainedParticipant, 50);
 });
 
+test("13. Share Text lifecycle: UTF-8 round-trip, 100 KB limit, headers, revocation, rate-limit, admin audit, abuse report & 0 rewards", async () => {
+  mem.clearAll();
+  const { MAX_TEXT_SHARE_BYTES } = require("../lib/security");
+  const now = new Date();
+
+  // Prepare an active campaign and verified participant to confirm text shares earn 0 rewards
+  const adminLogin = await loginAs("test_admin", "TestAdminStrongPassword!99");
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.data.token;
+
+  const campRes = await fetch(`${baseUrl}/api/admin/campaigns`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({
+      name: "Share Text Rewards Exclusion Check",
+      startAt: new Date(now.getTime() - 2 * 3600 * 1000).toISOString(),
+      endAt: new Date(now.getTime() + 5 * 24 * 3600 * 1000).toISOString(),
+      timezone: "Asia/Dubai",
+      eligibleCountries: ["AE"],
+      eligibilityRequirements: "UAE residents 18+.",
+      marketplace: "amazon.ae",
+      currency: "AED",
+      rewardValue: 50,
+      prizeCount: 1,
+      fundedBudget: 100,
+      expectedFees: 0,
+      tiePolicy: "extend_budget_for_tied_ranks",
+      tieReserveBudget: 50,
+      deliveryDeadline: new Date(now.getTime() + 10 * 24 * 3600 * 1000).toISOString(),
+      supportContact: "support@fylshare.com",
+      legalAndBrandReviewConfirmed: true,
+      fundingVerifiedByOwner: true,
+    }),
+  });
+  assert.equal(campRes.status, 201);
+  const campaign = (await campRes.json()).campaign;
+
+  await fetch(`${baseUrl}/api/admin/campaigns/${campaign.campaignId}/status`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ action: "activate", reason: "Activate for text exclusion test" }),
+  });
+
+  const enrollRes = await fetch(`${baseUrl}/api/rewards/enroll`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.1" },
+    body: JSON.stringify({
+      email: "text_creator@example.com",
+      declaredCountry: "AE",
+      serviceMessagesAccepted: true,
+    }),
+  });
+  assert.equal(enrollRes.status, 200);
+  const enrollData = await enrollRes.json();
+
+  const verifyRes = await fetch(`${baseUrl}/api/rewards/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.1" },
+    body: JSON.stringify({
+      enrollmentSessionToken: enrollData.enrollmentSessionToken,
+      otp: enrollData._testVerification.otp,
+    }),
+  });
+  assert.equal(verifyRes.status, 200);
+  const verifyData = await verifyRes.json();
+
+  // 1. Rejects terms not accepted & empty text
+  const noTermsRes = await fetch(`${baseUrl}/api/text-shares`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.2" },
+    body: JSON.stringify({ text: "hello", termsAccepted: false }),
+  });
+  assert.equal(noTermsRes.status, 400);
+
+  const emptyRes = await fetch(`${baseUrl}/api/text-shares`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.2" },
+    body: JSON.stringify({ text: "   \n\t  ", termsAccepted: true }),
+  });
+  assert.equal(emptyRes.status, 400);
+
+  // 2. Rejects payload over 100 KB UTF-8 with HTTP 413 (including multi-byte UTF-8 under 100k chars)
+  const overLimitMultiByte = "🚀".repeat(MAX_TEXT_SHARE_BYTES / 4 + 1); // > 100 KB UTF-8 bytes
+  assert.ok(Buffer.byteLength(overLimitMultiByte, "utf8") > MAX_TEXT_SHARE_BYTES);
+  const tooBigRes = await fetch(`${baseUrl}/api/text-shares`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.2" },
+    body: JSON.stringify({ text: overLimitMultiByte, termsAccepted: true }),
+  });
+  assert.equal(tooBigRes.status, 413);
+
+  // 3. Exact UTF-8 round-trip: leading/trailing spaces, tabs, blank lines, emoji, RTL Arabic, XSS payload, >1,000 lines
+  const lines = [];
+  for (let i = 1; i <= 1005; i++) {
+    lines.push(`Line ${i}:\tcolA\tcolB`);
+  }
+  const complexText =
+    "  Leading spaces & tabs\t\t\n\n" +
+    "مرحبا بكم في فايل شير 🚀✨\n" +
+    "<script>alert('xss')</script><img src=x onerror=alert(1)> https://example.com\n" +
+    lines.join("\n") +
+    "\n  Trailing whitespace preserved  ";
+
+  const createRes = await fetch(`${baseUrl}/api/text-shares`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Forwarded-For": "10.9.0.2",
+      "X-Participant-Token": verifyData.participantToken,
+      "X-Event-Id": "txt_evt_1",
+    },
+    body: JSON.stringify({
+      text: complexText,
+      name: "My Paste Note",
+      termsAccepted: true,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  assert.equal(created.type, "text");
+  assert.match(created.code, /^\d{6}$/);
+  assert.ok(created.shareToken.length >= 16);
+  assert.ok(created.revokeToken.length >= 16);
+  assert.equal(created.files[0].extension, ".txt");
+  assert.match(created.files[0].name, /\.txt$/i);
+  assert.equal(created.qualifiesForUploadPoints, false);
+  assert.equal(created.uploadPointsAwarded, 0);
+  const createdDoc = await Upload.findOne({ transferId: created.transferId });
+  assert.equal(createdDoc.participantId, null);
+
+  // Check policy advertises maxTextShareBytes
+  const policyRes = await fetch(`${baseUrl}/api/policy`);
+  assert.equal(policyRes.status, 200);
+  const policyData = await policyRes.json();
+  assert.equal(policyData.maxTextShareBytes, MAX_TEXT_SHARE_BYTES);
+
+  // 4. Retrieve metadata via 6-digit code & QR shareToken
+  const metaRes = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
+    headers: { "X-Forwarded-For": "10.9.0.3" },
+  });
+  assert.equal(metaRes.status, 200);
+  assert.equal(metaRes.headers.get("x-robots-tag"), "noindex, nofollow");
+  const meta = await metaRes.json();
+  assert.equal(meta.type, "text");
+  assert.equal(meta.rawEndpoint, `/api/uploads/${created.code}/raw`);
+  assert.equal(meta.content, undefined);
+  assert.equal(meta.text, undefined);
+
+  // 5. Raw endpoint returns exact UTF-8 bytes & safe headers
+  const rawRes = await fetch(`${baseUrl}${meta.rawEndpoint}?download=true`, {
+    headers: { "X-Forwarded-For": "10.9.0.3" },
+  });
+  assert.equal(rawRes.status, 200);
+  assert.equal(rawRes.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.match(rawRes.headers.get("content-disposition"), /^attachment; filename="/);
+  assert.equal(rawRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(rawRes.headers.get("x-robots-tag"), "noindex, nofollow");
+  const returnedText = await rawRes.text();
+  assert.equal(returnedText, complexText);
+
+  // Verify QR token raw access also works identically
+  const qrMetaRes = await fetch(
+    `${baseUrl}/api/uploads/${encodeURIComponent(created.shareToken)}?token=${encodeURIComponent(
+      created.shareToken
+    )}`,
+    { headers: { "X-Forwarded-For": "10.9.0.4" } }
+  );
+  assert.equal(qrMetaRes.status, 200);
+  const qrMeta = await qrMetaRes.json();
+  const qrRawRes = await fetch(`${baseUrl}${qrMeta.rawEndpoint}`, {
+    headers: { "X-Forwarded-For": "10.9.0.4" },
+  });
+  assert.equal(qrRawRes.status, 200);
+  assert.equal(await qrRawRes.text(), complexText);
+
+  // Verify participant earned ZERO rewards points for text upload + downloads
+  const partMeRes = await fetch(`${baseUrl}/api/rewards/me`, {
+    headers: { "X-Participant-Token": verifyData.participantToken },
+  });
+  assert.equal(partMeRes.status, 200);
+  const partMe = await partMeRes.json();
+  assert.equal(partMe.participant.points.uploadPoints, 0);
+  assert.equal(partMe.participant.points.deliveryPoints, 0);
+  assert.equal(partMe.participant.points.approvedPoints, 0);
+
+  // 6. Abuse reporting works for text shares
+  const abuseRes = await fetch(`${baseUrl}/api/report`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.5" },
+    body: JSON.stringify({
+      code: created.code,
+      category: "harassment",
+      reason: "Test abuse report on shared text note",
+    }),
+  });
+  assert.equal(abuseRes.status, 201);
+
+  // 7. Admin list shows type="text" without leaking text content; audited file-access returns textContent
+  const adminListRes = await fetch(`${baseUrl}/api/admin/transfers`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(adminListRes.status, 200);
+  const adminList = await adminListRes.json();
+  const foundRow = adminList.items.find((t) => t.transferId === created.transferId);
+  assert.ok(foundRow);
+  assert.equal(foundRow.type, "text");
+  assert.equal(foundRow.textContent, undefined);
+  assert.equal(foundRow.text, undefined);
+
+  const auditOpenRes = await fetch(
+    `${baseUrl}/api/admin/transfers/${encodeURIComponent(created.transferId)}/file-access`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ fileIndex: 0, reason: "Abuse report review" }),
+    }
+  );
+  assert.equal(auditOpenRes.status, 200);
+  const auditOpenData = await auditOpenRes.json();
+  assert.equal(auditOpenData.type, "text");
+  assert.equal(auditOpenData.textContent, complexText);
+
+  const auditLogs = await AdminAuditLog.find({ targetId: `${created.transferId}:file_0` });
+  assert.ok(auditLogs.some((log) => log.action === "open_file_content"));
+
+  // 8. Sender revoke disables code + purges storage while keeping legal audit metadata
+  const revokeRes = await fetch(`${baseUrl}/api/uploads/${created.code}/revoke`, {
+    method: "POST",
+    headers: { "X-Revoke-Token": created.revokeToken, "X-Forwarded-For": "10.9.0.6" },
+  });
+  assert.equal(revokeRes.status, 200);
+
+  const afterRevokeMeta = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
+    headers: { "X-Forwarded-For": "10.9.0.7" },
+  });
+  assert.equal(afterRevokeMeta.status, 404);
+
+  const afterRevokeRaw = await fetch(`${baseUrl}/api/uploads/${created.code}/raw`, {
+    headers: { "X-Forwarded-For": "10.9.0.7" },
+  });
+  assert.equal(afterRevokeRaw.status, 404);
+
+  const revokedDoc = await Upload.findOne({ transferId: created.transferId });
+  assert.equal(revokedDoc.status, "revoked");
+  assert.equal(revokedDoc.revokedCode, created.code);
+  assert.equal(revokedDoc.revokerIp, "10.9.0.6");
+  assert.ok(revokedDoc.storageDeletedAt);
+
+  // 9. Wrong-code brute-force rate limit triggers 429 on repeated invalid lookups
+  let rateLimitedStatus = 0;
+  for (let i = 0; i < 45; i++) {
+    const attempt = await fetch(`${baseUrl}/api/uploads/999999`, {
+      headers: { "X-Forwarded-For": "10.9.0.99" },
+    });
+    if (attempt.status === 429) {
+      rateLimitedStatus = 429;
+      break;
+    }
+  }
+  assert.equal(rateLimitedStatus, 429);
+});
+
+

@@ -53,6 +53,12 @@ const fileSchema = new mongoose.Schema(
 const uploadSchema = new mongoose.Schema({
   transferId: { type: String, index: true },
   eventId: { type: String, index: true, default: null },
+  type: {
+    type: String,
+    enum: ["file", "text"],
+    default: "file",
+    index: true,
+  },
   transferType: {
     type: String,
     enum: ["anonymous", "workspace"],
