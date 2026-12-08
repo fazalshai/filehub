@@ -1413,4 +1413,108 @@ test("13. Share Text lifecycle: UTF-8 round-trip, 100 KB limit, headers, revocat
   assert.equal(rateLimitedStatus, 429);
 });
 
+test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RAM, verifies magic bytes, and cleans up rejected blobs", async () => {
+  mem.clearAll();
+  const { Readable } = require("node:stream");
+
+  const storedObjects = new Map();
+  const deletedPaths = [];
+  setStorageBucketForTesting({
+    name: "fileverse-krwk3.firebasestorage.app",
+    file(storagePath) {
+      return {
+        async getSignedUrl({ action }) {
+          return [`https://storage.googleapis.com/mock-signed/${action}/${encodeURIComponent(storagePath)}`];
+        },
+        async getMetadata() {
+          const buf = storedObjects.get(storagePath);
+          if (!buf) throw new Error("No such object");
+          return [{ size: buf.length }];
+        },
+        createReadStream({ start = 0, end } = {}) {
+          const buf = storedObjects.get(storagePath) || Buffer.alloc(0);
+          const slice = buf.subarray(start, typeof end === "number" ? end + 1 : buf.length);
+          return Readable.from([slice]);
+        },
+        async delete() {
+          deletedPaths.push(storagePath);
+          storedObjects.delete(storagePath);
+        },
+      };
+    },
+  });
+
+  try {
+    // 1. Disallowed extension (.exe) is rejected in /init before issuing any signed URL
+    const badInit = await fetch(`${baseUrl}/api/uploads/init`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.1" },
+      body: JSON.stringify({
+        files: [{ name: "trojan.exe", size: 1024, type: "application/x-msdownload" }],
+        termsAccepted: true,
+      }),
+    });
+    assert.equal(badInit.status, 400);
+
+    // 2. Allowed extension (.pdf) receives direct signed PUT URL & pendingUploadToken
+    const spoofInit = await fetch(`${baseUrl}/api/uploads/init`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.2" },
+      body: JSON.stringify({
+        files: [{ name: "fake.pdf", size: 12, type: "application/pdf" }],
+        termsAccepted: true,
+      }),
+    });
+    assert.equal(spoofInit.status, 200);
+    const spoofData = await spoofInit.json();
+    assert.equal(spoofData.mode, "direct_gcs");
+    assert.match(spoofData.files[0].uploadUrl, /^https:\/\/storage\.googleapis\.com\//);
+
+    // Spoofed executable ("MZ") uploaded directly to GCS is rejected on /complete and purged from GCS
+    storedObjects.set(spoofData.files[0].storagePath, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+    const spoofComplete = await fetch(`${baseUrl}/api/uploads/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.2" },
+      body: JSON.stringify({ pendingUploadToken: spoofData.pendingUploadToken, termsAccepted: true }),
+    });
+    assert.equal(spoofComplete.status, 400);
+    assert.ok(deletedPaths.includes(spoofData.files[0].storagePath));
+
+    // 3. Valid PDF succeeds through direct GCS init -> mock PUT -> /complete without buffering in Node RAM
+    const validInit = await fetch(`${baseUrl}/api/uploads/init`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.3" },
+      body: JSON.stringify({
+        files: [{ name: "slides.pdf", size: 32, type: "application/pdf" }],
+        termsAccepted: true,
+      }),
+    });
+    assert.equal(validInit.status, 200);
+    const validData = await validInit.json();
+    const pdfBuf = Buffer.from("%PDF-1.7\nDirect GCS payload\n%%EOF");
+    storedObjects.set(validData.files[0].storagePath, pdfBuf);
+
+    const completeRes = await fetch(`${baseUrl}/api/uploads/complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Forwarded-For": "10.10.0.3",
+        "X-Event-Id": "dir_evt_1",
+      },
+      body: JSON.stringify({
+        pendingUploadToken: validData.pendingUploadToken,
+        name: "Direct Slides",
+        termsAccepted: true,
+      }),
+    });
+    assert.equal(completeRes.status, 201);
+    const completed = await completeRes.json();
+    assert.equal(completed.type, "file");
+    assert.match(completed.code, /^\d{6}$/);
+    assert.equal(completed.totalBytes, pdfBuf.length);
+  } finally {
+    setStorageBucketForTesting(null);
+  }
+});
+
 

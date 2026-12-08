@@ -3,6 +3,9 @@ const mongoose = require("mongoose");
 const cors = require("cors");
 const multer = require("multer");
 const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const admin = require("firebase-admin");
 require("dotenv").config();
 
@@ -105,6 +108,7 @@ const allowedOrigins = [
   "https://fylshare.vercel.app",
   "https://filehub-gyll.web.app",
   "https://fileverse-krwk3.web.app",
+  "https://fileverse-krwk3.firebaseapp.com",
   "http://localhost:3000",
   "http://localhost:3001",
   "http://localhost:3002",
@@ -148,14 +152,73 @@ app.use(
 
 app.use(express.json({ limit: "1mb" }));
 
-// ===== MULTER CONFIG =====
+// ===== MULTER CONFIG (DISK-STREAMED SO UPLOADS NEVER EXCEED 512MB RAM) =====
+const TMP_UPLOAD_DIR = path.join(os.tmpdir(), "fylshare-uploads");
+try {
+  fs.mkdirSync(TMP_UPLOAD_DIR, { recursive: true });
+} catch {
+  // Ignore if exists
+}
+
 const uploadMiddleware = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, TMP_UPLOAD_DIR),
+    filename: (req, file, cb) =>
+      cb(null, `${Date.now()}_${crypto.randomBytes(8).toString("hex")}`),
+  }),
   limits: {
     fileSize: SUPPORTED_TYPE_POLICY.maxTotalBytes,
     files: SUPPORTED_TYPE_POLICY.maxFilesPerTransfer,
   },
 });
+
+async function readHeadBytes(file, maxBytes = 65536) {
+  if (Buffer.isBuffer(file.buffer)) {
+    return file.buffer.subarray(0, maxBytes);
+  }
+  if (!file.path) return Buffer.alloc(0);
+  const fh = await fs.promises.open(file.path, "r");
+  try {
+    const stat = await fh.stat();
+    const len = Math.min(stat.size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
+async function cleanupTempFiles(files) {
+  if (!Array.isArray(files)) return;
+  await Promise.all(
+    files.map((f) =>
+      f && f.path ? fs.promises.unlink(f.path).catch(() => {}) : Promise.resolve()
+    )
+  );
+}
+
+async function readGcsHeaderBytes(storagePath, maxBytes = 65536) {
+  if (!bucket || !storagePath) return { buffer: Buffer.alloc(0), size: 0 };
+  const gcsFile = bucket.file(storagePath);
+  const [meta] = await gcsFile.getMetadata();
+  const actualSize = Number(meta?.size || 0);
+  if (actualSize === 0) {
+    return { buffer: Buffer.alloc(0), size: 0 };
+  }
+  const endByte = Math.min(actualSize - 1, maxBytes - 1);
+  const chunks = [];
+  await new Promise((resolve, reject) => {
+    const rs = gcsFile.createReadStream({ start: 0, end: endByte });
+    rs.on("data", (chunk) => chunks.push(chunk));
+    rs.on("error", reject);
+    rs.on("end", resolve);
+  });
+  return {
+    buffer: Buffer.concat(chunks),
+    size: actualSize,
+  };
+}
 
 // ===== RATE LIMITERS =====
 const lookupRateMap = new Map();
@@ -319,8 +382,8 @@ async function uploadToFirebasePrivate(file, transferId, fileId, inspection) {
     ? `attachment; filename="${inspection.sanitizedName.replace(/"/g, "")}"`
     : `inline; filename="${inspection.sanitizedName.replace(/"/g, "")}"`;
 
-  const stream = fileUpload.createWriteStream({
-    resumable: false,
+  const writeStream = fileUpload.createWriteStream({
+    resumable: Boolean(file.path && file.size > 5 * 1024 * 1024),
     metadata: {
       contentType: file.mimetype || "application/octet-stream",
       contentDisposition,
@@ -329,8 +392,8 @@ async function uploadToFirebasePrivate(file, transferId, fileId, inspection) {
   });
 
   return new Promise((resolve, reject) => {
-    stream.on("error", (err) => reject(err));
-    stream.on("finish", async () => {
+    writeStream.on("error", (err) => reject(err));
+    writeStream.on("finish", () => {
       // Do NOT call fileUpload.makePublic()! Keep objects private and authorize at download time.
       resolve({
         fileId,
@@ -346,7 +409,13 @@ async function uploadToFirebasePrivate(file, transferId, fileId, inspection) {
         storageDeleted: false,
       });
     });
-    stream.end(file.buffer);
+    if (file.path) {
+      const readStream = fs.createReadStream(file.path);
+      readStream.on("error", (err) => reject(err));
+      readStream.pipe(writeStream);
+    } else {
+      writeStream.end(file.buffer || Buffer.alloc(0));
+    }
   });
 }
 
@@ -1273,6 +1342,7 @@ app.post("/api/uploads", (req, res) => {
       if (rawEventId) {
         const existingUpload = await Upload.findOne({ eventId: rawEventId });
         if (existingUpload) {
+          await cleanupTempFiles(req.files);
           return res.status(200).json({
             message: "Upload complete (idempotent replay)",
             idempotentReplay: true,
@@ -1308,6 +1378,7 @@ app.post("/api/uploads", (req, res) => {
       }
 
       if (multerErr) {
+        await cleanupTempFiles(req.files);
         await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
         if (participant) {
           participant.rawFailedUploads = (participant.rawFailedUploads || 0) + 1;
@@ -1354,10 +1425,14 @@ app.post("/api/uploads", (req, res) => {
           return res.status(400).json({ error: "Total transfer size exceeds the 1 GB limit." });
         }
 
-        // Validate every file against the supported-type policy and magic-byte signatures
+        // Validate every file against the supported-type policy and magic-byte signatures (reading only first 64 KB from disk)
         const inspections = [];
         for (const file of req.files) {
-          const check = inspectUploadedFile(file);
+          const headBuffer = await readHeadBytes(file, 65536);
+          const check = inspectUploadedFile({
+            originalname: file.originalname,
+            buffer: headBuffer,
+          });
           if (!check.accepted) {
             await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
             if (participant) {
@@ -1372,236 +1447,33 @@ app.post("/api/uploads", (req, res) => {
           inspections.push(check);
         }
 
-        // Generate cryptographically secure 6-digit code (ensuring no collision with active transfers)
-        let code = generateRetrievalCode();
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const existing = await Upload.findOne({ code, status: "available" });
-          if (!existing) break;
-          code = generateRetrievalCode();
-        }
-
         const transferId = `tr_${generateHighEntropyToken(12)}`;
-        const shareToken = generateHighEntropyToken(24);
-        const revokeToken = generateHighEntropyToken(24);
-        // Persistent storage by default (null expiresAt unless FILE_TTL_HOURS env var is explicitly set)
-        const expiresAt = FILE_TTL_HOURS
-          ? new Date(now.getTime() + FILE_TTL_HOURS * 3600 * 1000)
-          : null;
 
-        // Upload files privately to storage
+        // Upload files privately to storage (streamed from temp disk so 512MB instances never OOM)
         const uploadedFiles = await Promise.all(
           req.files.map((file, idx) =>
-            uploadToFirebasePrivate(file, transferId, `f_${idx + 1}_${generateHighEntropyToken(6)}`, inspections[idx])
+            uploadToFirebasePrivate(
+              file,
+              transferId,
+              `f_${idx + 1}_${generateHighEntropyToken(6)}`,
+              inspections[idx]
+            )
           )
         );
 
-        const finalFileData = uploadedFiles.map((f) => ({ ...f, code }));
-
-        // Derive City, State/Region, and Country from server headers + consented client location metadata
-        const clientGeo = {
-          city: typeof req.body?.city === "string" ? req.body.city : "",
-          region: typeof req.body?.region === "string" ? req.body.region : "",
-          countryCode: typeof req.body?.countryCode === "string" ? req.body.countryCode : "",
-          countryName: typeof req.body?.countryName === "string" ? req.body.countryName : "",
-        };
-        const locInfo = resolveRequestLocation(req, clientGeo);
-        const rawLabel = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 80) : "";
-
-        const overallScanStatus = inspections.some(
-          (i) => i.scanStatus === "uninspectable_encrypted_archive"
-        )
-          ? "uninspectable_encrypted_archive"
-          : "passed";
-
-        const sessionHash = extractSessionHash(req);
-        const ipDailyHash = extractIpDailyHash(req);
-        const structureSignature = computeStructureSignature(finalFileData, totalBytes);
-        const activeCampaign = await getActiveOrDefaultProgram(now);
-
-        let effectiveParticipant = participant;
-        let rewardEnrollment = null;
-        const inlineRewardEmail =
-          typeof req.body?.rewardEmail === "string" ? normalizeEmail(req.body.rewardEmail) : "";
-
-        if (inlineRewardEmail && isValidEmail(inlineRewardEmail)) {
-          let emailParticipant = await RewardParticipant.findOne({
-            campaignId: activeCampaign.campaignId,
-            email: inlineRewardEmail,
-          });
-          const otp = generateOtpCode();
-          const verificationToken = generateHighEntropyToken(24);
-          const verifyExpiresAt = new Date(now.getTime() + 30 * 60 * 1000);
-          const declaredCountry =
-            (typeof req.body?.rewardCountry === "string" &&
-              req.body.rewardCountry.trim().toUpperCase()) ||
-            locInfo.countryCode ||
-            "AE";
-
-          if (!emailParticipant) {
-            emailParticipant = new RewardParticipant({
-              participantId: `part_${generateHighEntropyToken(10)}`,
-              campaignId: activeCampaign.campaignId,
-              email: inlineRewardEmail,
-              emailVerified: false,
-              verificationTokenHash: hashToken(verificationToken),
-              verificationOtpHash: hashToken(otp),
-              verificationExpiresAt: verifyExpiresAt,
-              verificationResendCount: 1,
-              lastVerificationSentAt: now,
-              serviceMessagesAccepted: true,
-              marketingOptIn: req.body?.rewardMarketingOptIn === "true",
-              declaredCountry,
-              approxIpCountry: locInfo.countryCode || null,
-              sessionHashes: sessionHash ? [sessionHash] : [],
-              createdAt: now,
-            });
-            await emailParticipant.save();
-          } else if (!emailParticipant.emailVerified) {
-            emailParticipant.verificationTokenHash = hashToken(verificationToken);
-            emailParticipant.verificationOtpHash = hashToken(otp);
-            emailParticipant.verificationExpiresAt = verifyExpiresAt;
-            emailParticipant.lastVerificationSentAt = now;
-            await emailParticipant.save();
-          }
-
-          effectiveParticipant = emailParticipant;
-
-          if (!emailParticipant.emailVerified) {
-            await sendRewardsServiceEmail({
-              to: inlineRewardEmail,
-              subject: `Verify your email for ${activeCampaign.name}`,
-              category: "service_verification",
-              template: "verify_enrollment",
-              metadata: {
-                campaignId: activeCampaign.campaignId,
-                expiresInMinutes: 30,
-                verificationCode: otp,
-                verificationToken,
-              },
-            });
-            const enrollmentSessionToken = createSignedToken(
-              {
-                scope: "rewards_enrollment_pending",
-                participantId: emailParticipant.participantId,
-                campaignId: activeCampaign.campaignId,
-              },
-              30 * 60
-            );
-            rewardEnrollment = {
-              email: inlineRewardEmail,
-              emailVerified: false,
-              participantId: emailParticipant.participantId,
-              enrollmentSessionToken,
-              ...(process.env.REWARDS_EMAIL_ENABLED !== "true"
-                ? { stagingVerificationOtp: otp }
-                : {}),
-            };
-          } else {
-            const pToken = createSignedToken(
-              {
-                scope: "participant_session",
-                participantId: emailParticipant.participantId,
-                campaignId: activeCampaign.campaignId,
-              },
-              7 * 24 * 3600
-            );
-            rewardEnrollment = {
-              email: inlineRewardEmail,
-              emailVerified: true,
-              participantId: emailParticipant.participantId,
-              participantToken: pToken,
-            };
-          }
-        }
-
-        const newUpload = new Upload({
+        const responsePayload = await finalizeUploadRecord({
+          req,
           transferId,
           eventId: rawEventId,
-          transferType: "anonymous",
-          name: rawLabel || "",
-          code,
-          codeHash: hashToken(code),
-          shareTokenHash: hashToken(shareToken),
-          revokeTokenHash: hashToken(revokeToken),
-          files: finalFileData,
-          fileCount: finalFileData.length,
-          size: totalBytes,
-          status: "available",
-          scanStatus: overallScanStatus,
-          date: now,
-          expiresAt,
-          city: locInfo.city,
-          region: locInfo.region,
-          countryCode: locInfo.countryCode,
-          countryName: locInfo.countryName,
-          locationSource: locInfo.locationSource,
-          locationStatus: locInfo.locationStatus,
-          deviceCategory: locInfo.deviceCategory,
-          location: locInfo.locationDisplay,
-          participantId: effectiveParticipant ? effectiveParticipant.participantId : null,
-          campaignId:
-            effectiveParticipant &&
-            activeCampaign &&
-            effectiveParticipant.campaignId === activeCampaign.campaignId
-              ? activeCampaign.campaignId
-              : effectiveParticipant
-              ? effectiveParticipant.campaignId
-              : null,
-          uploaderSessionHash: sessionHash,
-          uploaderIpHash: ipDailyHash,
-          uploaderIp: getClientRateKey(req),
-          uploaderUserAgent: String((req.headers && req.headers["user-agent"]) || "").slice(0, 200),
-          termsAccepted: req.body?.termsAccepted !== "false",
-          termsAcceptedAt: now,
-          termsVersion: "2026-11-25",
-          structureSignature,
-        });
-
-        if (effectiveParticipant) {
-          await scoreUploadForParticipant({
-            participant: effectiveParticipant,
-            campaign: activeCampaign,
-            uploadDoc: newUpload,
-            eventId: rawEventId,
-            sessionHash,
-            now,
-          });
-        }
-
-        await newUpload.save();
-
-        await incrementDailyStats(now, {
-          transfersCreated: 1,
-          filesUploaded: finalFileData.length,
-          bytesUploaded: totalBytes,
-        });
-
-        res.status(201).json({
-          message: "Upload complete",
-          transferId,
-          code,
-          shareToken,
-          revokeToken,
-          createdAt: now.toISOString(),
-          expiresAt: expiresAt ? expiresAt.toISOString() : null,
-          status: "available",
-          scanStatus: overallScanStatus,
-          fileCount: finalFileData.length,
+          finalFileData: uploadedFiles,
+          inspections,
           totalBytes,
-          participantId: newUpload.participantId,
-          qualifiesForUploadPoints: newUpload.qualifiesForUploadPoints,
-          uploadPointsAwarded: newUpload.uploadPointsAwarded,
-          rewardEnrollment,
-          files: finalFileData.map((f, idx) => ({
-            index: idx,
-            fileId: f.fileId,
-            name: f.name,
-            size: f.size,
-            type: f.type,
-            extension: f.extension,
-            scanStatus: f.scanStatus,
-          })),
+          metaBody: req.body || {},
+          participant,
+          now,
         });
+
+        res.status(201).json(responsePayload);
       } catch (error) {
         console.error("Upload error:", error);
         await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
@@ -1610,9 +1482,504 @@ app.post("/api/uploads", (req, res) => {
           await participant.save();
         }
         res.status(500).json({ error: "Failed to process upload" });
+      } finally {
+        await cleanupTempFiles(req.files);
       }
     }
   );
+});
+
+// Shared helper to finalize a verified upload transfer (used by both multipart and direct-GCS uploads)
+async function finalizeUploadRecord({
+  req,
+  transferId,
+  eventId,
+  finalFileData,
+  inspections,
+  totalBytes,
+  metaBody,
+  participant,
+  now,
+}) {
+  let code = generateRetrievalCode();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const existing = await Upload.findOne({ code, status: "available" });
+    if (!existing) break;
+    code = generateRetrievalCode();
+  }
+
+  const shareToken = generateHighEntropyToken(24);
+  const revokeToken = generateHighEntropyToken(24);
+  const expiresAt = FILE_TTL_HOURS
+    ? new Date(now.getTime() + FILE_TTL_HOURS * 3600 * 1000)
+    : null;
+
+  const filesWithCode = finalFileData.map((f) => ({ ...f, code }));
+
+  const clientGeo = {
+    city: typeof metaBody?.city === "string" ? metaBody.city : "",
+    region: typeof metaBody?.region === "string" ? metaBody.region : "",
+    countryCode: typeof metaBody?.countryCode === "string" ? metaBody.countryCode : "",
+    countryName: typeof metaBody?.countryName === "string" ? metaBody.countryName : "",
+  };
+  const locInfo = resolveRequestLocation(req, clientGeo);
+  const rawLabel = typeof metaBody?.name === "string" ? metaBody.name.trim().slice(0, 80) : "";
+
+  const overallScanStatus = inspections.some(
+    (i) => i.scanStatus === "uninspectable_encrypted_archive"
+  )
+    ? "uninspectable_encrypted_archive"
+    : "passed";
+
+  const sessionHash = extractSessionHash(req);
+  const ipDailyHash = extractIpDailyHash(req);
+  const structureSignature = computeStructureSignature(filesWithCode, totalBytes);
+  const activeCampaign = await getActiveOrDefaultProgram(now);
+
+  let effectiveParticipant = participant;
+  let rewardEnrollment = null;
+  const inlineRewardEmail =
+    typeof metaBody?.rewardEmail === "string" ? normalizeEmail(metaBody.rewardEmail) : "";
+
+  if (inlineRewardEmail && isValidEmail(inlineRewardEmail)) {
+    let emailParticipant = await RewardParticipant.findOne({
+      campaignId: activeCampaign.campaignId,
+      email: inlineRewardEmail,
+    });
+    const otp = generateOtpCode();
+    const verificationToken = generateHighEntropyToken(24);
+    const verifyExpiresAt = new Date(now.getTime() + 30 * 60 * 1000);
+    const declaredCountry =
+      (typeof metaBody?.rewardCountry === "string" &&
+        metaBody.rewardCountry.trim().toUpperCase()) ||
+      locInfo.countryCode ||
+      "AE";
+
+    if (!emailParticipant) {
+      emailParticipant = new RewardParticipant({
+        participantId: `part_${generateHighEntropyToken(10)}`,
+        campaignId: activeCampaign.campaignId,
+        email: inlineRewardEmail,
+        emailVerified: false,
+        verificationTokenHash: hashToken(verificationToken),
+        verificationOtpHash: hashToken(otp),
+        verificationExpiresAt: verifyExpiresAt,
+        verificationResendCount: 1,
+        lastVerificationSentAt: now,
+        serviceMessagesAccepted: true,
+        marketingOptIn:
+          metaBody?.rewardMarketingOptIn === "true" || metaBody?.rewardMarketingOptIn === true,
+        declaredCountry,
+        approxIpCountry: locInfo.countryCode || null,
+        sessionHashes: sessionHash ? [sessionHash] : [],
+        createdAt: now,
+      });
+      await emailParticipant.save();
+    } else if (!emailParticipant.emailVerified) {
+      emailParticipant.verificationTokenHash = hashToken(verificationToken);
+      emailParticipant.verificationOtpHash = hashToken(otp);
+      emailParticipant.verificationExpiresAt = verifyExpiresAt;
+      emailParticipant.lastVerificationSentAt = now;
+      await emailParticipant.save();
+    }
+
+    effectiveParticipant = emailParticipant;
+
+    if (!emailParticipant.emailVerified) {
+      await sendRewardsServiceEmail({
+        to: inlineRewardEmail,
+        subject: `Verify your email for ${activeCampaign.name}`,
+        category: "service_verification",
+        template: "verify_enrollment",
+        metadata: {
+          campaignId: activeCampaign.campaignId,
+          expiresInMinutes: 30,
+          verificationCode: otp,
+          verificationToken,
+        },
+      });
+      const enrollmentSessionToken = createSignedToken(
+        {
+          scope: "rewards_enrollment_pending",
+          participantId: emailParticipant.participantId,
+          campaignId: activeCampaign.campaignId,
+        },
+        30 * 60
+      );
+      rewardEnrollment = {
+        email: inlineRewardEmail,
+        emailVerified: false,
+        participantId: emailParticipant.participantId,
+        enrollmentSessionToken,
+        ...(process.env.REWARDS_EMAIL_ENABLED !== "true"
+          ? { stagingVerificationOtp: otp }
+          : {}),
+      };
+    } else {
+      const pToken = createSignedToken(
+        {
+          scope: "participant_session",
+          participantId: emailParticipant.participantId,
+          campaignId: activeCampaign.campaignId,
+        },
+        7 * 24 * 3600
+      );
+      rewardEnrollment = {
+        email: inlineRewardEmail,
+        emailVerified: true,
+        participantId: emailParticipant.participantId,
+        participantToken: pToken,
+      };
+    }
+  }
+
+  const newUpload = new Upload({
+    transferId,
+    eventId: eventId || null,
+    type: "file",
+    transferType: "anonymous",
+    name: rawLabel || "",
+    code,
+    codeHash: hashToken(code),
+    shareTokenHash: hashToken(shareToken),
+    revokeTokenHash: hashToken(revokeToken),
+    files: filesWithCode,
+    fileCount: filesWithCode.length,
+    size: totalBytes,
+    status: "available",
+    scanStatus: overallScanStatus,
+    date: now,
+    expiresAt,
+    city: locInfo.city,
+    region: locInfo.region,
+    countryCode: locInfo.countryCode,
+    countryName: locInfo.countryName,
+    locationSource: locInfo.locationSource,
+    locationStatus: locInfo.locationStatus,
+    deviceCategory: locInfo.deviceCategory,
+    location: locInfo.locationDisplay,
+    participantId: effectiveParticipant ? effectiveParticipant.participantId : null,
+    campaignId:
+      effectiveParticipant &&
+      activeCampaign &&
+      effectiveParticipant.campaignId === activeCampaign.campaignId
+        ? activeCampaign.campaignId
+        : effectiveParticipant
+        ? effectiveParticipant.campaignId
+        : null,
+    uploaderSessionHash: sessionHash,
+    uploaderIpHash: ipDailyHash,
+    uploaderIp: getClientRateKey(req),
+    uploaderUserAgent: String((req.headers && req.headers["user-agent"]) || "").slice(0, 200),
+    termsAccepted: metaBody?.termsAccepted !== "false" && metaBody?.termsAccepted !== false,
+    termsAcceptedAt: now,
+    termsVersion: "2026-11-25",
+    structureSignature,
+  });
+
+  if (effectiveParticipant) {
+    await scoreUploadForParticipant({
+      participant: effectiveParticipant,
+      campaign: activeCampaign,
+      uploadDoc: newUpload,
+      eventId,
+      sessionHash,
+      now,
+    });
+  }
+
+  await newUpload.save();
+
+  await incrementDailyStats(now, {
+    transfersCreated: 1,
+    filesUploaded: filesWithCode.length,
+    bytesUploaded: totalBytes,
+  });
+
+  return {
+    message: "Upload complete",
+    type: "file",
+    transferId,
+    code,
+    shareToken,
+    revokeToken,
+    createdAt: now.toISOString(),
+    expiresAt: expiresAt ? expiresAt.toISOString() : null,
+    status: "available",
+    scanStatus: overallScanStatus,
+    fileCount: filesWithCode.length,
+    totalBytes,
+    participantId: newUpload.participantId,
+    qualifiesForUploadPoints: newUpload.qualifiesForUploadPoints,
+    uploadPointsAwarded: newUpload.uploadPointsAwarded,
+    rewardEnrollment,
+    files: filesWithCode.map((f, idx) => ({
+      index: idx,
+      fileId: f.fileId,
+      name: f.name,
+      size: f.size,
+      type: f.type,
+      extension: f.extension,
+      scanStatus: f.scanStatus,
+    })),
+  };
+}
+
+// Direct-to-Firebase Storage Step 1: Validate metadata & issue V4 signed PUT URLs (zero file bytes hit Node RAM)
+app.post("/api/uploads/init", async (req, res) => {
+  const clientKey = getClientRateKey(req);
+  const createRate = checkRateLimit(createRateMap, `create:${clientKey}`, 30, 60 * 1000);
+  if (!createRate.allowed) {
+    return res.status(429).json({
+      error: "Too many upload requests from your network. Please wait a minute and try again.",
+    });
+  }
+
+  try {
+    if (req.body?.termsAccepted === false || req.body?.termsAccepted === "false") {
+      return res.status(400).json({
+        error: "You must accept the Terms, Privacy Notice, and monitoring agreement before uploading.",
+      });
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    if (rawFiles.length === 0) {
+      return res.status(400).json({ error: "Please select at least one file to upload." });
+    }
+    if (rawFiles.length > SUPPORTED_TYPE_POLICY.maxFilesPerTransfer) {
+      return res.status(400).json({
+        error: `Maximum ${SUPPORTED_TYPE_POLICY.maxFilesPerTransfer} files allowed per transfer.`,
+      });
+    }
+
+    const totalBytes = rawFiles.reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+    if (totalBytes > SUPPORTED_TYPE_POLICY.maxTotalBytes) {
+      return res.status(400).json({ error: "Total transfer size exceeds the 1 GB limit." });
+    }
+
+    // Check extension whitelist/blacklist immediately before issuing upload URLs
+    const manifest = [];
+    for (let idx = 0; idx < rawFiles.length; idx++) {
+      const f = rawFiles[idx] || {};
+      const cleanName = sanitizeFilename(f.name || `file_${idx + 1}`);
+      const dotIdx = cleanName.toLowerCase().lastIndexOf(".");
+      const ext = dotIdx > 0 ? cleanName.toLowerCase().slice(dotIdx) : "";
+      if (!ext) {
+        return res.status(400).json({
+          error: `File "${cleanName}" must have a supported file extension.`,
+          code: "UNSUPPORTED_OR_UNSAFE_FILE",
+        });
+      }
+      if (SUPPORTED_TYPE_POLICY.blockedExtensions.has(ext)) {
+        return res.status(400).json({
+          error: `File type "${ext}" (${cleanName}) is not permitted by our supported file policy.`,
+          code: "UNSUPPORTED_OR_UNSAFE_FILE",
+        });
+      }
+      if (!SUPPORTED_TYPE_POLICY.allowedExtensions.has(ext)) {
+        return res.status(400).json({
+          error: `Unsupported file extension "${ext}" (${cleanName}).`,
+          code: "UNSUPPORTED_OR_UNSAFE_FILE",
+        });
+      }
+      manifest.push({
+        index: idx,
+        fileId: `f_${idx + 1}_${generateHighEntropyToken(6)}`,
+        name: cleanName,
+        size: Number(f.size) || 0,
+        type: String(f.type || "application/octet-stream").slice(0, 120),
+        extension: ext,
+      });
+    }
+
+    if (!bucket) {
+      return res.json({ mode: "multipart_fallback" });
+    }
+
+    const transferId = `tr_${generateHighEntropyToken(12)}`;
+    const now = Date.now();
+    const signedFiles = [];
+
+    for (const item of manifest) {
+      const storagePath = `uploads/${transferId}/${item.fileId}${item.extension}`;
+      const [uploadUrl] = await bucket.file(storagePath).getSignedUrl({
+        version: "v4",
+        action: "write",
+        expires: now + 15 * 60 * 1000,
+        contentType: item.type,
+      });
+      signedFiles.push({
+        ...item,
+        storagePath,
+        uploadUrl,
+      });
+    }
+
+    const pendingUploadToken = createSignedToken(
+      {
+        scope: "direct_upload_init",
+        transferId,
+        manifest: signedFiles.map((s) => ({
+          fileId: s.fileId,
+          name: s.name,
+          size: s.size,
+          type: s.type,
+          extension: s.extension,
+          storagePath: s.storagePath,
+        })),
+      },
+      30 * 60
+    );
+
+    res.json({
+      mode: "direct_gcs",
+      transferId,
+      pendingUploadToken,
+      files: signedFiles,
+    });
+  } catch (error) {
+    console.error("Direct upload init error:", error);
+    res.json({ mode: "multipart_fallback" });
+  }
+});
+
+// Direct-to-Firebase Storage Step 2: Inspect first 64KB of each object in GCS & create transfer record
+app.post("/api/uploads/complete", async (req, res) => {
+  const now = new Date();
+  const rawEventId =
+    req.headers["x-event-id"] || (req.body && req.body.eventId)
+      ? String(req.headers["x-event-id"] || req.body.eventId)
+          .trim()
+          .slice(0, 100)
+      : null;
+
+  if (rawEventId) {
+    const existingUpload = await Upload.findOne({ eventId: rawEventId });
+    if (existingUpload) {
+      return res.status(200).json({
+        message: "Upload complete (idempotent replay)",
+        idempotentReplay: true,
+        type: existingUpload.type || "file",
+        transferId: existingUpload.transferId,
+        code: existingUpload.code,
+        createdAt: new Date(existingUpload.date).toISOString(),
+        expiresAt: existingUpload.expiresAt
+          ? new Date(existingUpload.expiresAt).toISOString()
+          : null,
+        status: existingUpload.status,
+        scanStatus: existingUpload.scanStatus,
+        fileCount: existingUpload.fileCount,
+        totalBytes: existingUpload.size,
+        qualifiesForUploadPoints: existingUpload.qualifiesForUploadPoints,
+        uploadPointsAwarded: existingUpload.uploadPointsAwarded,
+        files: (existingUpload.files || []).map((f, idx) => ({
+          index: idx,
+          fileId: f.fileId,
+          name: f.name,
+          size: f.size,
+          type: f.type,
+          extension: f.extension,
+          scanStatus: f.scanStatus,
+        })),
+      });
+    }
+  }
+
+  const participant = await extractParticipantFromRequest(req);
+  await incrementDailyStats(now, { uploadAttempts: 1 });
+  if (participant) {
+    participant.rawUploadAttempts = (participant.rawUploadAttempts || 0) + 1;
+  }
+
+  try {
+    const payload = verifySignedToken(String(req.body?.pendingUploadToken || ""));
+    if (!payload || payload.scope !== "direct_upload_init" || !Array.isArray(payload.manifest)) {
+      await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
+      if (participant) {
+        participant.rawFailedUploads = (participant.rawFailedUploads || 0) + 1;
+        await participant.save();
+      }
+      return res.status(400).json({ error: "Invalid or expired upload session token." });
+    }
+
+    const inspections = [];
+    const finalFileData = [];
+    let actualTotalBytes = 0;
+
+    for (const item of payload.manifest) {
+      let headBuf = Buffer.alloc(0);
+      let storedSize = Number(item.size) || 0;
+      try {
+        const gcsHead = await readGcsHeaderBytes(item.storagePath, 65536);
+        headBuf = gcsHead.buffer;
+        storedSize = gcsHead.size;
+      } catch (err) {
+        await deleteFromFirebase(payload.manifest);
+        await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
+        return res.status(400).json({
+          error: `Uploaded file "${item.name}" could not be verified in cloud storage.`,
+        });
+      }
+
+      actualTotalBytes += storedSize;
+      const check = inspectUploadedFile({ originalname: item.name, buffer: headBuf });
+      if (!check.accepted) {
+        await deleteFromFirebase(payload.manifest);
+        await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
+        if (participant) {
+          participant.rawFailedUploads = (participant.rawFailedUploads || 0) + 1;
+          await participant.save();
+        }
+        return res.status(400).json({
+          error: check.reason,
+          code: "UNSUPPORTED_OR_UNSAFE_FILE",
+        });
+      }
+
+      inspections.push(check);
+      finalFileData.push({
+        fileId: item.fileId,
+        name: check.sanitizedName,
+        storagePath: item.storagePath,
+        url: "",
+        isPublicLegacy: false,
+        size: storedSize,
+        type: item.type,
+        extension: check.extension,
+        scanStatus: check.scanStatus,
+        forceAttachment: check.forceAttachment,
+        storageDeleted: false,
+      });
+    }
+
+    if (actualTotalBytes > SUPPORTED_TYPE_POLICY.maxTotalBytes) {
+      await deleteFromFirebase(payload.manifest);
+      await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
+      return res.status(400).json({ error: "Total transfer size exceeds the 1 GB limit." });
+    }
+
+    const resultPayload = await finalizeUploadRecord({
+      req,
+      transferId: payload.transferId,
+      eventId: rawEventId,
+      finalFileData,
+      inspections,
+      totalBytes: actualTotalBytes,
+      metaBody: req.body || {},
+      participant,
+      now,
+    });
+
+    res.status(201).json(resultPayload);
+  } catch (error) {
+    console.error("Direct upload complete error:", error);
+    await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
+    if (participant) {
+      participant.rawFailedUploads = (participant.rawFailedUploads || 0) + 1;
+      await participant.save();
+    }
+    res.status(500).json({ error: "Failed to finalize direct upload" });
+  }
 });
 
 // Retrieve transfer metadata by 6-digit code OR high-entropy shareToken
