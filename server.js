@@ -1489,6 +1489,63 @@ app.post("/api/uploads", (req, res) => {
   );
 });
 
+// Link or create a verified RewardParticipant in one step for inline upload / post-upload optional email entry
+async function upsertSimpleEmailParticipant({
+  email,
+  declaredCountry = "AE",
+  marketingOptIn = false,
+  campaign,
+  approxIpCountry = null,
+  sessionHash = null,
+  now = new Date(),
+}) {
+  let participant = await RewardParticipant.findOne({
+    campaignId: campaign.campaignId,
+    email,
+  });
+
+  if (!participant) {
+    participant = new RewardParticipant({
+      participantId: `part_${generateHighEntropyToken(10)}`,
+      campaignId: campaign.campaignId,
+      email,
+      emailVerified: true,
+      verifiedAt: now,
+      serviceMessagesAccepted: true,
+      marketingOptIn: Boolean(marketingOptIn),
+      declaredCountry,
+      approxIpCountry,
+      sessionHashes: sessionHash ? [sessionHash] : [],
+      createdAt: now,
+    });
+    await participant.save();
+  } else if (!participant.emailVerified) {
+    participant.emailVerified = true;
+    participant.verifiedAt = participant.verifiedAt || now;
+    participant.serviceMessagesAccepted = true;
+    await participant.save();
+  }
+
+  const participantToken = createSignedToken(
+    {
+      scope: "participant_session",
+      participantId: participant.participantId,
+      campaignId: campaign.campaignId,
+    },
+    7 * 24 * 3600
+  );
+
+  return {
+    participant,
+    enrollment: {
+      email,
+      emailVerified: true,
+      participantId: participant.participantId,
+      participantToken,
+    },
+  };
+}
+
 // Shared helper to finalize a verified upload transfer (used by both multipart and direct-GCS uploads)
 async function finalizeUploadRecord({
   req,
@@ -1542,95 +1599,23 @@ async function finalizeUploadRecord({
     typeof metaBody?.rewardEmail === "string" ? normalizeEmail(metaBody.rewardEmail) : "";
 
   if (inlineRewardEmail && isValidEmail(inlineRewardEmail)) {
-    let emailParticipant = await RewardParticipant.findOne({
-      campaignId: activeCampaign.campaignId,
-      email: inlineRewardEmail,
-    });
-    const otp = generateOtpCode();
-    const verificationToken = generateHighEntropyToken(24);
-    const verifyExpiresAt = new Date(now.getTime() + 30 * 60 * 1000);
     const declaredCountry =
       (typeof metaBody?.rewardCountry === "string" &&
         metaBody.rewardCountry.trim().toUpperCase()) ||
       locInfo.countryCode ||
       "AE";
-
-    if (!emailParticipant) {
-      emailParticipant = new RewardParticipant({
-        participantId: `part_${generateHighEntropyToken(10)}`,
-        campaignId: activeCampaign.campaignId,
-        email: inlineRewardEmail,
-        emailVerified: false,
-        verificationTokenHash: hashToken(verificationToken),
-        verificationOtpHash: hashToken(otp),
-        verificationExpiresAt: verifyExpiresAt,
-        verificationResendCount: 1,
-        lastVerificationSentAt: now,
-        serviceMessagesAccepted: true,
-        marketingOptIn:
-          metaBody?.rewardMarketingOptIn === "true" || metaBody?.rewardMarketingOptIn === true,
-        declaredCountry,
-        approxIpCountry: locInfo.countryCode || null,
-        sessionHashes: sessionHash ? [sessionHash] : [],
-        createdAt: now,
-      });
-      await emailParticipant.save();
-    } else if (!emailParticipant.emailVerified) {
-      emailParticipant.verificationTokenHash = hashToken(verificationToken);
-      emailParticipant.verificationOtpHash = hashToken(otp);
-      emailParticipant.verificationExpiresAt = verifyExpiresAt;
-      emailParticipant.lastVerificationSentAt = now;
-      await emailParticipant.save();
-    }
-
-    effectiveParticipant = emailParticipant;
-
-    if (!emailParticipant.emailVerified) {
-      await sendRewardsServiceEmail({
-        to: inlineRewardEmail,
-        subject: `Verify your email for ${activeCampaign.name}`,
-        category: "service_verification",
-        template: "verify_enrollment",
-        metadata: {
-          campaignId: activeCampaign.campaignId,
-          expiresInMinutes: 30,
-          verificationCode: otp,
-          verificationToken,
-        },
-      });
-      const enrollmentSessionToken = createSignedToken(
-        {
-          scope: "rewards_enrollment_pending",
-          participantId: emailParticipant.participantId,
-          campaignId: activeCampaign.campaignId,
-        },
-        30 * 60
-      );
-      rewardEnrollment = {
-        email: inlineRewardEmail,
-        emailVerified: false,
-        participantId: emailParticipant.participantId,
-        enrollmentSessionToken,
-        ...(process.env.REWARDS_EMAIL_ENABLED !== "true"
-          ? { stagingVerificationOtp: otp }
-          : {}),
-      };
-    } else {
-      const pToken = createSignedToken(
-        {
-          scope: "participant_session",
-          participantId: emailParticipant.participantId,
-          campaignId: activeCampaign.campaignId,
-        },
-        7 * 24 * 3600
-      );
-      rewardEnrollment = {
-        email: inlineRewardEmail,
-        emailVerified: true,
-        participantId: emailParticipant.participantId,
-        participantToken: pToken,
-      };
-    }
+    const linked = await upsertSimpleEmailParticipant({
+      email: inlineRewardEmail,
+      declaredCountry,
+      marketingOptIn:
+        metaBody?.rewardMarketingOptIn === "true" || metaBody?.rewardMarketingOptIn === true,
+      campaign: activeCampaign,
+      approxIpCountry: locInfo.countryCode || null,
+      sessionHash,
+      now,
+    });
+    effectiveParticipant = linked.participant;
+    rewardEnrollment = linked.enrollment;
   }
 
   const newUpload = new Upload({
@@ -4051,6 +4036,75 @@ app.post("/api/rewards/claim-transfer", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ error: "Failed to claim transfer" });
+  }
+});
+
+// 5b. Simple Single-Step Optional Email Attach (zero OTP / zero redirect from post-upload card)
+app.post("/api/rewards/quick-attach", async (req, res) => {
+  try {
+    const clientKey = getClientRateKey(req);
+    const rate = checkRateLimit(rewardsRateMap, `quick_attach:${clientKey}`, 20, 10 * 60 * 1000);
+    if (!rate.allowed) {
+      return res.status(429).json({ error: "Too many requests. Please wait a few minutes." });
+    }
+
+    const { code, revokeToken, email } = req.body || {};
+    const cleanEmail = normalizeEmail(email);
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ error: "Please enter a valid email address." });
+    }
+    if (!revokeToken || String(revokeToken).trim().length < 16) {
+      return res.status(401).json({ error: "Upload ownership token is required." });
+    }
+
+    const uploadDoc = await Upload.findOne({
+      code: String(code || "").trim(),
+      revokeTokenHash: hashToken(String(revokeToken).trim()),
+    });
+    if (!uploadDoc) {
+      return res.status(404).json({ error: "Transfer not found or ownership token invalid." });
+    }
+    if (uploadDoc.type === "text") {
+      return res.status(400).json({ error: "Text shares are not eligible for Rewards." });
+    }
+
+    const now = new Date();
+    const activeCampaign = await getActiveOrDefaultProgram(now);
+    const locInfo = resolveRequestLocation(req, {});
+    const sessionHash = extractSessionHash(req);
+
+    const linked = await upsertSimpleEmailParticipant({
+      email: cleanEmail,
+      declaredCountry: locInfo.countryCode || "AE",
+      campaign: activeCampaign,
+      approxIpCountry: locInfo.countryCode || null,
+      sessionHash,
+      now,
+    });
+
+    if (!uploadDoc.participantId) {
+      uploadDoc.participantId = linked.participant.participantId;
+      uploadDoc.campaignId = activeCampaign.campaignId;
+      if (!uploadDoc.uploaderSessionHash && sessionHash) {
+        uploadDoc.uploaderSessionHash = sessionHash;
+      }
+      await scoreUploadForParticipant({
+        participant: linked.participant,
+        campaign: activeCampaign,
+        uploadDoc,
+        eventId: `quick_${uploadDoc.transferId}`,
+        sessionHash,
+        now,
+      });
+      await uploadDoc.save();
+    }
+
+    res.json({
+      message: "Email linked to transfer.",
+      ...linked.enrollment,
+    });
+  } catch (error) {
+    res.status(500).json({ error: "Failed to link email" });
   }
 });
 

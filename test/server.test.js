@@ -1536,6 +1536,22 @@ test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RA
     assert.equal(completed.type, "file");
     assert.match(completed.code, /^\d{6}$/);
     assert.equal(completed.totalBytes, pdfBuf.length);
+
+    // 4. Optional quick-attach links an email in one step without OTP redirects
+    const attachRes = await fetch(`${baseUrl}/api/rewards/quick-attach`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.4" },
+      body: JSON.stringify({
+        code: completed.code,
+        revokeToken: completed.revokeToken,
+        email: "simple_user@example.com",
+      }),
+    });
+    assert.equal(attachRes.status, 200);
+    const attachData = await attachRes.json();
+    assert.equal(attachData.email, "simple_user@example.com");
+    assert.equal(attachData.emailVerified, true);
+    assert.ok(attachData.participantToken);
   } finally {
     setStorageBucketForTesting(null);
   }
