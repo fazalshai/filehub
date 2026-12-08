@@ -314,10 +314,10 @@ test("5. Cleanup retries, failure observability, and historical record preservat
   setStorageBucketForTesting(null);
 });
 
-test("6. Uploader revocation deletes server files, distinct from local device history", async () => {
+test("6. Uploaders cannot revoke transfers once uploaded (403); admin deletion deletes files & preserves audit trail", async () => {
   mem.clearAll();
 
-  const validPdfBuffer = Buffer.from("%PDF-1.7\nRevoke test\n%%EOF");
+  const validPdfBuffer = Buffer.from("%PDF-1.7\nNo sender revoke test\n%%EOF");
   const form = new FormData();
   form.append("name", "Temp Doc");
   form.append("files", new Blob([validPdfBuffer], { type: "application/pdf" }), "temp.pdf");
@@ -329,50 +329,56 @@ test("6. Uploader revocation deletes server files, distinct from local device hi
   const created = await createRes.json();
   assert.equal(createRes.status, 201);
 
-  // Attempting to revoke without revokeToken fails with 401
-  const badRevoke = await fetch(`${baseUrl}/api/uploads/${created.code}/revoke`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ revokeToken: "wrong_token" }),
-  });
-  assert.equal(badRevoke.status, 401);
-
-  // Revoking with valid revokeToken succeeds and immediately disables retrieval
-  const goodRevoke = await fetch(`${baseUrl}/api/uploads/${created.code}/revoke`, {
+  // Sender attempting to revoke — even with a valid revokeToken — is rejected with 403
+  const senderRevoke = await fetch(`${baseUrl}/api/uploads/${created.code}/revoke`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Revoke-Token": created.revokeToken,
     },
+    body: JSON.stringify({ revokeToken: created.revokeToken }),
   });
-  assert.equal(goodRevoke.status, 200);
+  assert.equal(senderRevoke.status, 403);
 
-  const afterRevokeLookup = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
+  // Transfer remains active and retrievable after sender revoke attempt
+  const stillAvailable = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
     headers: { "X-Forwarded-For": "10.0.2.1" },
   });
-  assert.equal(afterRevokeLookup.status, 404);
+  assert.equal(stillAvailable.status, 200);
 
-  // Admin can still inspect full compliance audit metadata (original code, label, filenames, IP, and audit log)
+  // Authenticated Admin retains moderation deletion via DELETE /api/uploads/:id
   const adminLogin = await loginAs("test_admin", "TestAdminStrongPassword!99");
+  const adminDel = await fetch(`${baseUrl}/api/uploads/${encodeURIComponent(created.transferId)}`, {
+    method: "DELETE",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${adminLogin.data.token}`,
+    },
+    body: JSON.stringify({ reason: "Admin moderation test" }),
+  });
+  assert.equal(adminDel.status, 200);
+
+  const afterAdminDel = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
+    headers: { "X-Forwarded-For": "10.0.2.2" },
+  });
+  assert.equal(afterAdminDel.status, 404);
+
+  // Admin can still inspect compliance audit metadata (filenames, IP, and audit log)
   const adminTransfers = await (
     await fetch(`${baseUrl}/api/admin/transfers?period=all_retained`, {
       headers: { Authorization: `Bearer ${adminLogin.data.token}` },
     })
   ).json();
-  const revokedRecord = adminTransfers.items.find((t) => t.transferId === created.transferId);
-  assert.ok(revokedRecord);
-  assert.equal(revokedRecord.status, "revoked");
-  assert.equal(revokedRecord.code, null);
-  assert.equal(revokedRecord.revokedCode, created.code);
-  assert.equal(revokedRecord.label, "Temp Doc");
-  assert.equal(revokedRecord.files[0].name, "temp.pdf");
-  assert.equal(revokedRecord.files[0].storageDeleted, true);
-  assert.ok(revokedRecord.revokedAt);
-  assert.ok(revokedRecord.uploaderIp);
+  const deletedRecord = adminTransfers.items.find((t) => t.transferId === created.transferId);
+  assert.ok(deletedRecord);
+  assert.equal(deletedRecord.status, "deleted");
+  assert.equal(deletedRecord.code, null);
+  assert.equal(deletedRecord.files[0].storageDeleted, true);
+  assert.ok(deletedRecord.storageDeletedAt);
 
-  const revokeLogs = await AdminAuditLog.find({ action: "sender_revoke_transfer" });
-  assert.equal(revokeLogs.length, 1);
-  assert.equal(revokeLogs[0].metadata.revokedCode, created.code);
+  const deleteLogs = await AdminAuditLog.find({ action: "delete_transfer" });
+  assert.equal(deleteLogs.length, 1);
+  assert.equal(deleteLogs[0].targetId, created.transferId);
 });
 
 test("7. Workspace isolation: omitting PIN or using wrong workspace token is denied", async () => {
@@ -1108,10 +1114,14 @@ test("12. Bounded scoring, caps, self-download exclusion, duplicate structure fl
   assert.equal(finalDispatchData.results[0].assignedCardId, reservedCardId);
 
   // Post-reward retention: active_winner@example.com uploads a new file AFTER receiving the reward!
-  // Also revoke their original upload to verify reward statistics survive file deletion/revocation!
-  await fetch(`${baseUrl}/api/uploads/${anonUpload.code}/revoke`, {
-    method: "POST",
-    headers: { "X-Revoke-Token": anonUpload.revokeToken },
+  // Also admin-delete their original upload to verify reward statistics survive server file deletion!
+  await fetch(`${baseUrl}/api/uploads/${encodeURIComponent(anonUpload.transferId)}`, {
+    method: "DELETE",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ reason: "Post-reward retention deletion check" }),
   });
 
   const postRewardForm = new FormData();
@@ -1376,28 +1386,41 @@ test("13. Share Text lifecycle: UTF-8 round-trip, 100 KB limit, headers, revocat
   const auditLogs = await AdminAuditLog.find({ targetId: `${created.transferId}:file_0` });
   assert.ok(auditLogs.some((log) => log.action === "open_file_content"));
 
-  // 8. Sender revoke disables code + purges storage while keeping legal audit metadata
-  const revokeRes = await fetch(`${baseUrl}/api/uploads/${created.code}/revoke`, {
+  // 8. Sender revoke is disabled (403) so uploaders cannot pull back shared text; Admin deletion purges storage & keeps audit logs
+  const senderRevokeRes = await fetch(`${baseUrl}/api/uploads/${created.code}/revoke`, {
     method: "POST",
     headers: { "X-Revoke-Token": created.revokeToken, "X-Forwarded-For": "10.9.0.6" },
   });
-  assert.equal(revokeRes.status, 200);
+  assert.equal(senderRevokeRes.status, 403);
 
-  const afterRevokeMeta = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
+  const stillAvailableMeta = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
     headers: { "X-Forwarded-For": "10.9.0.7" },
   });
-  assert.equal(afterRevokeMeta.status, 404);
+  assert.equal(stillAvailableMeta.status, 200);
 
-  const afterRevokeRaw = await fetch(`${baseUrl}/api/uploads/${created.code}/raw`, {
+  const adminDelRes = await fetch(`${baseUrl}/api/uploads/${encodeURIComponent(created.transferId)}`, {
+    method: "DELETE",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ reason: "Abuse report confirmed" }),
+  });
+  assert.equal(adminDelRes.status, 200);
+
+  const afterDelMeta = await fetch(`${baseUrl}/api/uploads/${created.code}`, {
     headers: { "X-Forwarded-For": "10.9.0.7" },
   });
-  assert.equal(afterRevokeRaw.status, 404);
+  assert.equal(afterDelMeta.status, 404);
 
-  const revokedDoc = await Upload.findOne({ transferId: created.transferId });
-  assert.equal(revokedDoc.status, "revoked");
-  assert.equal(revokedDoc.revokedCode, created.code);
-  assert.equal(revokedDoc.revokerIp, "10.9.0.6");
-  assert.ok(revokedDoc.storageDeletedAt);
+  const afterDelRaw = await fetch(`${baseUrl}/api/uploads/${created.code}/raw`, {
+    headers: { "X-Forwarded-For": "10.9.0.7" },
+  });
+  assert.equal(afterDelRaw.status, 404);
+
+  const deletedDoc = await Upload.findOne({ transferId: created.transferId });
+  assert.equal(deletedDoc.status, "deleted");
+  assert.ok(deletedDoc.storageDeletedAt);
 
   // 9. Wrong-code brute-force rate limit triggers 429 on repeated invalid lookups
   let rateLimitedStatus = 0;

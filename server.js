@@ -2539,80 +2539,13 @@ app.all("/api/uploads/:identifier/files/:fileIndex/download", async (req, res) =
   }
 });
 
-// Uploader Self-Revocation (Deletes stored files using the uploader's revokeToken while retaining aggregate/reward counters)
+// Sender Self-Revocation is Disabled (Uploaders cannot pull back or delete transfers once uploaded; admins retain takedown DELETE /api/uploads/:id)
 app.post("/api/uploads/:code/revoke", async (req, res) => {
-  try {
-    const code = String(req.params.code || "").trim();
-    const revokeToken =
-      req.headers["x-revoke-token"] || (req.body && req.body.revokeToken) || "";
-
-    if (!revokeToken || revokeToken.length < 16) {
-      return res.status(401).json({
-        error: "Valid uploader revocation token is required to delete server files.",
-      });
-    }
-
-    const uploadData = await Upload.findOne({
-      $or: [{ code }, { transferId: code }],
-      revokeTokenHash: hashToken(revokeToken),
-    });
-
-    if (!uploadData) {
-      return res.status(404).json({ error: "Transfer not found or already deleted." });
-    }
-
-    const delResult = await deleteFromFirebase(uploadData.files);
-    const now = new Date();
-    const deletedCount = Array.isArray(uploadData.files) ? uploadData.files.length : 0;
-
-    uploadData.status = delResult.ok ? "revoked" : "deletion_pending";
-    uploadData.storageDeletedAt = delResult.ok ? now : null;
-    uploadData.revokedAt = now;
-    uploadData.revokerIp = getClientRateKey(req);
-    uploadData.lastCleanupError = delResult.ok ? null : delResult.errors.join("; ");
-    uploadData.revokedCode = uploadData.code || uploadData.revokedCode || null;
-    uploadData.code = null;
-    uploadData.shareTokenHash = null;
-    uploadData.revokeTokenHash = null;
-    // Retain original label and filenames in Admin metadata while purging the stored file blobs from cloud storage
-    if (Array.isArray(uploadData.files)) {
-      uploadData.files = uploadData.files.map((f, idx) =>
-        preserveFileOperationalMetrics(f, idx, {
-          name: f.name,
-          code: "",
-          storageDeleted: delResult.ok,
-        })
-      );
-    }
-
-    await uploadData.save();
-    await incrementDailyStats(now, {
-      transfersRevoked: 1,
-      filesDeleted: delResult.ok ? deletedCount : 0,
-    });
-    await recordAuditLog({
-      actor: "sender",
-      role: "uploader",
-      action: "sender_revoke_transfer",
-      targetType: "transfer",
-      targetId: uploadData.transferId || String(uploadData._id),
-      reason: "Sender deleted/revoked transfer using revokeToken",
-      result: delResult.ok ? "success" : "error",
-      metadata: {
-        revokedCode: uploadData.revokedCode,
-        location: uploadData.location || "Unknown",
-        uploaderIp: uploadData.uploaderIp || null,
-        revokerIp: uploadData.revokerIp || null,
-      },
-    });
-
-    res.json({
-      message: "Transfer revoked and stored files deleted from server.",
-      status: uploadData.status,
-    });
-  } catch (error) {
-    res.status(500).json({ error: "Failed to revoke transfer" });
-  }
+  return res.status(403).json({
+    error:
+      "Sender revocation is disabled. Transfers cannot be revoked or deleted once uploaded; contact support/admin for takedown requests.",
+    code: "SENDER_REVOKE_DISABLED",
+  });
 });
 
 // Protect legacy GET /api/uploads and DELETE /api/uploads/:code with Admin Authentication
