@@ -373,6 +373,7 @@ test("6. Uploaders cannot revoke transfers once uploaded (403); admin deletion d
   assert.ok(deletedRecord);
   assert.equal(deletedRecord.status, "deleted");
   assert.equal(deletedRecord.code, null);
+  assert.equal(deletedRecord.revokedCode, created.code);
   assert.equal(deletedRecord.files[0].storageDeleted, true);
   assert.ok(deletedRecord.storageDeletedAt);
 

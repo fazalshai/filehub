@@ -2578,6 +2578,7 @@ app.delete("/api/uploads/:code", requireAdminAuth(["admin"]), async (req, res) =
     uploadData.storageDeletedAt = delResult.ok ? now : null;
     uploadData.metadataMinimizedAt = now;
     uploadData.lastCleanupError = delResult.ok ? null : delResult.errors.join("; ");
+    uploadData.revokedCode = uploadData.code || uploadData.revokedCode || null;
     uploadData.code = null;
     uploadData.shareTokenHash = null;
     uploadData.revokeTokenHash = null;
@@ -3475,6 +3476,7 @@ app.post(
             await deleteFromFirebase(transfer.files);
             transfer.status = "deleted";
             transfer.storageDeletedAt = new Date();
+            transfer.revokedCode = transfer.code || transfer.revokedCode || null;
             transfer.code = null;
             transfer.shareTokenHash = null;
             transfer.name = "[Removed after moderation]";
