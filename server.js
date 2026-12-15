@@ -601,7 +601,7 @@ async function runStorageCleanupCycle() {
 }
 
 // ===== NORMALIZE TRANSFER RECORD FOR ADMIN & API =====
-function normalizeTransferForAdmin(doc, includeFileNames = true) {
+function normalizeTransferForAdmin(doc, includeFileNames = true, emailMap = null) {
   const now = new Date();
   const rawDate = doc.date ? new Date(doc.date) : now;
   const computedExpiresAt = doc.expiresAt ? new Date(doc.expiresAt) : null;
@@ -690,6 +690,9 @@ function normalizeTransferForAdmin(doc, includeFileNames = true) {
     bundleDownloadClicks: doc.bundleDownloadClicks || 0,
     bundleDownloadRequests: doc.bundleDownloadRequests || 0,
     participantId: doc.participantId || null,
+    uploaderEmail:
+      doc.uploaderEmail ||
+      (doc.participantId && emailMap ? emailMap.get(doc.participantId) || null : null),
     campaignId: doc.campaignId || null,
     qualifiesForUploadPoints: Boolean(doc.qualifiesForUploadPoints),
     uploadPointsAwarded: doc.uploadPointsAwarded || 0,
@@ -1173,6 +1176,11 @@ app.post("/api/text-shares", async (req, res) => {
       });
     }
 
+    const rawLabel = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+    if (!rawLabel) {
+      return res.status(400).json({ error: "Please enter a name or label for this transfer." });
+    }
+
     const rawText = typeof body.text === "string" ? body.text : "";
     if (!rawText || rawText.trim().length === 0) {
       return res.status(400).json({ error: "Please paste or enter text to share." });
@@ -1203,7 +1211,6 @@ app.post("/api/text-shares", async (req, res) => {
       ? new Date(now.getTime() + FILE_TTL_HOURS * 3600 * 1000)
       : null;
 
-    const rawLabel = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
     const baseTxtName = rawLabel
       ? sanitizeFilename(rawLabel.replace(/\.txt$/i, "")).slice(0, 60)
       : "shared-note";
@@ -1395,6 +1402,17 @@ app.post("/api/uploads", (req, res) => {
       }
 
       try {
+        const rawLabel =
+          typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 80) : "";
+        if (!rawLabel) {
+          await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
+          if (participant) {
+            participant.rawFailedUploads = (participant.rawFailedUploads || 0) + 1;
+            await participant.save();
+          }
+          return res.status(400).json({ error: "Please enter a name or label for this transfer." });
+        }
+
         if (!req.files || req.files.length === 0) {
           await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
           if (participant) {
@@ -1644,6 +1662,7 @@ async function finalizeUploadRecord({
     deviceCategory: locInfo.deviceCategory,
     location: locInfo.locationDisplay,
     participantId: effectiveParticipant ? effectiveParticipant.participantId : null,
+    uploaderEmail: effectiveParticipant ? effectiveParticipant.email : null,
     campaignId:
       effectiveParticipant &&
       activeCampaign &&
@@ -1725,6 +1744,11 @@ app.post("/api/uploads/init", async (req, res) => {
       return res.status(400).json({
         error: "You must accept the Terms, Privacy Notice, and monitoring agreement before uploading.",
       });
+    }
+
+    const rawLabel = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 80) : "";
+    if (!rawLabel) {
+      return res.status(400).json({ error: "Please enter a name or label for this transfer." });
     }
 
     const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
@@ -1877,6 +1901,12 @@ app.post("/api/uploads/complete", async (req, res) => {
   }
 
   try {
+    const rawLabel =
+      typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 80) : "";
+    if (!rawLabel) {
+      return res.status(400).json({ error: "Please enter a name or label for this transfer." });
+    }
+
     const payload = verifySignedToken(String(req.body?.pendingUploadToken || ""));
     if (!payload || payload.scope !== "direct_upload_init" || !Array.isArray(payload.manifest)) {
       await incrementDailyStats(now, { uploadsFailedOrCancelled: 1 });
@@ -3102,7 +3132,28 @@ app.get("/api/admin/transfers", requireAdminAuth(["admin", "viewer"]), async (re
         DailyStats.find().sort({ dateKey: -1 }).limit(90).lean(),
       ]);
 
-    const normalizedAll = allMatchingDocs.map((doc) => normalizeTransferForAdmin(doc, true));
+    const missingEmailIds = Array.from(
+      new Set(
+        allMatchingDocs
+          .filter((doc) => !doc.uploaderEmail && doc.participantId)
+          .map((doc) => doc.participantId)
+      )
+    );
+    const emailMap = new Map();
+    if (missingEmailIds.length > 0) {
+      const partDocs = await RewardParticipant.find({
+        participantId: { $in: missingEmailIds },
+      }).lean();
+      for (const p of partDocs) {
+        if (p?.participantId && p?.email) {
+          emailMap.set(p.participantId, p.email);
+        }
+      }
+    }
+
+    const normalizedAll = allMatchingDocs.map((doc) =>
+      normalizeTransferForAdmin(doc, true, emailMap)
+    );
 
     // Apply view, effective status, and normalized country filters
     const filtered = normalizedAll.filter((item) => {
@@ -4011,6 +4062,7 @@ app.post("/api/rewards/claim-transfer", async (req, res) => {
     const now = new Date();
     const sessionHash = extractSessionHash(req);
     uploadDoc.participantId = participant.participantId;
+    uploadDoc.uploaderEmail = participant.email || uploadDoc.uploaderEmail || null;
     uploadDoc.campaignId = campaign.campaignId;
     if (!uploadDoc.uploaderSessionHash && sessionHash) {
       uploadDoc.uploaderSessionHash = sessionHash;
@@ -4084,6 +4136,7 @@ app.post("/api/rewards/quick-attach", async (req, res) => {
 
     if (!uploadDoc.participantId) {
       uploadDoc.participantId = linked.participant.participantId;
+      uploadDoc.uploaderEmail = linked.participant.email || cleanEmail;
       uploadDoc.campaignId = activeCampaign.campaignId;
       if (!uploadDoc.uploaderSessionHash && sessionHash) {
         uploadDoc.uploaderSessionHash = sessionHash;

@@ -91,6 +91,7 @@ test("2. File-type spoofing, executable signatures, and unsafe filenames are blo
   // Disguised text file renamed to .pdf (missing %PDF- header)
   const badPdfBuffer = Buffer.from("This is plain text pretending to be a PDF");
   const form2 = new FormData();
+  form2.append("name", "Disguised Notes");
   form2.append("files", new Blob([badPdfBuffer], { type: "application/pdf" }), "notes.pdf");
 
   const res2 = await fetch(`${baseUrl}/api/uploads`, {
@@ -100,6 +101,12 @@ test("2. File-type spoofing, executable signatures, and unsafe filenames are blo
   assert.equal(res2.status, 400);
   const body2 = await res2.json();
   assert.match(body2.error, /valid PDF header/i);
+
+  // Omitting required transfer name is rejected with 400
+  const noNameForm = new FormData();
+  noNameForm.append("files", new Blob([Buffer.from("%PDF-1.7\nNo name\n%%EOF")], { type: "application/pdf" }), "no_name.pdf");
+  const noNameRes = await fetch(`${baseUrl}/api/uploads`, { method: "POST", body: noNameForm });
+  assert.equal(noNameRes.status, 400);
 
   // Valid PDF upload with unsafe path traversal filename ("../../evil<script>.pdf") is sanitized
   const validPdfBuffer = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF");
@@ -864,6 +871,7 @@ test("12. Bounded scoring, caps, self-download exclusion, duplicate structure fl
   // Participant 1 registers FIRST ("early@example.com") and does only 1 upload (1 point)
   const earlyUser = await enrollAndVerify("early@example.com");
   const earlyForm = new FormData();
+  earlyForm.append("name", "Early Transfer");
   earlyForm.append(
     "files",
     new Blob([Buffer.from("%PDF-1.7\nEarly user file content 111\n%%EOF")], {
@@ -883,6 +891,7 @@ test("12. Bounded scoring, caps, self-download exclusion, duplicate structure fl
   // Participant 2 registers LATER ("active_winner@example.com")
   // First uploads anonymously, then joins rewards and claims the upload using the uploader's revokeToken!
   const preEnrollForm = new FormData();
+  preEnrollForm.append("name", "Winner Package");
   const multiFilePdf = Buffer.from("%PDF-1.7\nActive user transfer with 6 files\n%%EOF");
   for (let i = 1; i <= 6; i++) {
     preEnrollForm.append(
@@ -982,6 +991,7 @@ test("12. Bounded scoring, caps, self-download exclusion, duplicate structure fl
   const identicalBytes = Buffer.from("%PDF-1.7\nIdentical artificial payload\n%%EOF");
   for (let k = 1; k <= 3; k++) {
     const f = new FormData();
+    f.append("name", `Duplicate Transfer ${k}`);
     f.append("files", new Blob([identicalBytes], { type: "application/pdf" }), `dup_${k}.pdf`);
     await fetch(`${baseUrl}/api/uploads`, {
       method: "POST",
@@ -1126,6 +1136,7 @@ test("12. Bounded scoring, caps, self-download exclusion, duplicate structure fl
   });
 
   const postRewardForm = new FormData();
+  postRewardForm.append("name", "Post-Reward File");
   postRewardForm.append(
     "files",
     new Blob([Buffer.from("%PDF-1.7\nPost-reward organic usage\n%%EOF")], {
@@ -1225,18 +1236,25 @@ test("13. Share Text lifecycle: UTF-8 round-trip, 100 KB limit, headers, revocat
   assert.equal(verifyRes.status, 200);
   const verifyData = await verifyRes.json();
 
-  // 1. Rejects terms not accepted & empty text
+  // 1. Rejects missing name, terms not accepted & empty text
+  const noNameTextRes = await fetch(`${baseUrl}/api/text-shares`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.2" },
+    body: JSON.stringify({ text: "hello", termsAccepted: true }),
+  });
+  assert.equal(noNameTextRes.status, 400);
+
   const noTermsRes = await fetch(`${baseUrl}/api/text-shares`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.2" },
-    body: JSON.stringify({ text: "hello", termsAccepted: false }),
+    body: JSON.stringify({ name: "No Terms", text: "hello", termsAccepted: false }),
   });
   assert.equal(noTermsRes.status, 400);
 
   const emptyRes = await fetch(`${baseUrl}/api/text-shares`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.2" },
-    body: JSON.stringify({ text: "   \n\t  ", termsAccepted: true }),
+    body: JSON.stringify({ name: "Empty", text: "   \n\t  ", termsAccepted: true }),
   });
   assert.equal(emptyRes.status, 400);
 
@@ -1246,7 +1264,7 @@ test("13. Share Text lifecycle: UTF-8 round-trip, 100 KB limit, headers, revocat
   const tooBigRes = await fetch(`${baseUrl}/api/text-shares`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.9.0.2" },
-    body: JSON.stringify({ text: overLimitMultiByte, termsAccepted: true }),
+    body: JSON.stringify({ name: "Too Big", text: overLimitMultiByte, termsAccepted: true }),
   });
   assert.equal(tooBigRes.status, 413);
 
@@ -1469,11 +1487,22 @@ test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RA
   });
 
   try {
-    // 1. Disallowed extension (.exe) is rejected in /init before issuing any signed URL
+    // 1. Missing name or disallowed extension (.exe) is rejected in /init before issuing signed URLs
+    const noNameInit = await fetch(`${baseUrl}/api/uploads/init`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.1" },
+      body: JSON.stringify({
+        files: [{ name: "report.pdf", size: 1024, type: "application/pdf" }],
+        termsAccepted: true,
+      }),
+    });
+    assert.equal(noNameInit.status, 400);
+
     const badInit = await fetch(`${baseUrl}/api/uploads/init`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.1" },
       body: JSON.stringify({
+        name: "Bad Malware",
         files: [{ name: "trojan.exe", size: 1024, type: "application/x-msdownload" }],
         termsAccepted: true,
       }),
@@ -1485,6 +1514,7 @@ test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RA
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.2" },
       body: JSON.stringify({
+        name: "Fake PDF Check",
         files: [{ name: "fake.pdf", size: 12, type: "application/pdf" }],
         termsAccepted: true,
       }),
@@ -1499,7 +1529,11 @@ test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RA
     const spoofComplete = await fetch(`${baseUrl}/api/uploads/complete`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.2" },
-      body: JSON.stringify({ pendingUploadToken: spoofData.pendingUploadToken, termsAccepted: true }),
+      body: JSON.stringify({
+        pendingUploadToken: spoofData.pendingUploadToken,
+        name: "Fake PDF Check",
+        termsAccepted: true,
+      }),
     });
     assert.equal(spoofComplete.status, 400);
     assert.ok(deletedPaths.includes(spoofData.files[0].storagePath));
@@ -1509,6 +1543,7 @@ test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RA
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.3" },
       body: JSON.stringify({
+        name: "Direct Slides",
         files: [{ name: "slides.pdf", size: 32, type: "application/pdf" }],
         termsAccepted: true,
       }),
@@ -1537,7 +1572,7 @@ test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RA
     assert.match(completed.code, /^\d{6}$/);
     assert.equal(completed.totalBytes, pdfBuf.length);
 
-    // 4. Optional quick-attach links an email in one step without OTP redirects
+    // 4. Optional quick-attach links an email in one step without OTP redirects & exposes uploaderEmail in Admin
     const attachRes = await fetch(`${baseUrl}/api/rewards/quick-attach`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.10.0.4" },
@@ -1552,6 +1587,17 @@ test("14. Direct-to-Firebase Storage (/api/uploads/init & /complete) bypasses RA
     assert.equal(attachData.email, "simple_user@example.com");
     assert.equal(attachData.emailVerified, true);
     assert.ok(attachData.participantToken);
+
+    const adminLogin = await loginAs("test_admin", "TestAdminStrongPassword!99");
+    const adminListRes = await fetch(`${baseUrl}/api/admin/transfers`, {
+      headers: { Authorization: `Bearer ${adminLogin.data.token}` },
+    });
+    assert.equal(adminListRes.status, 200);
+    const adminList = await adminListRes.json();
+    const row = adminList.items.find((t) => t.transferId === completed.transferId);
+    assert.ok(row);
+    assert.equal(row.label, "Direct Slides");
+    assert.equal(row.uploaderEmail, "simple_user@example.com");
   } finally {
     setStorageBucketForTesting(null);
   }

@@ -167,6 +167,7 @@ const uploadSchema = new mongoose.Schema({
 
   // Optional Activity-Based Rewards Association & Bounded Scoring Metadata
   participantId: { type: String, index: true, default: null },
+  uploaderEmail: { type: String, index: true, default: null },
   campaignId: { type: String, index: true, default: null },
   uploaderSessionHash: { type: String, default: null },
   uploaderIpHash: { type: String, default: null },
