@@ -2838,6 +2838,7 @@ function formatWorkspaceFiles(boxFiles = []) {
     index,
     fileId: f.fileId || f.code || `f_${index}`,
     name: f.name,
+    label: f.label || "",
     size: f.size,
     type: f.type || "application/octet-stream",
     extension: f.extension || "",
@@ -2878,12 +2879,22 @@ app.post("/api/workspaces/upload", (req, res) => {
         return res.status(400).json({ error: multerErr.message || "Upload error" });
       }
       try {
-        const { boxName, pin } = req.body || {};
+        const { boxName, pin, label, name } = req.body || {};
         const box = await Workspace.findOne({ boxName });
         if (!box) return res.status(404).json({ error: "Workspace not found" });
 
         if (!isWorkspaceAuthorized(req, box, pin)) {
           return res.status(401).json({ error: "Unauthorized workspace upload" });
+        }
+
+        const cleanLabel = String(label ?? name ?? "")
+          .replace(/[\u0000-\u001F\u007F]/g, " ")
+          .trim()
+          .slice(0, 80);
+        if (!cleanLabel) {
+          return res
+            .status(400)
+            .json({ error: "Please enter a file name or label to distinguish this upload." });
         }
 
         if (!req.files || req.files.length === 0) {
@@ -2916,6 +2927,7 @@ app.post("/api/workspaces/upload", (req, res) => {
 
         const newFiles = uploadedFiles.map((f) => ({
           ...f,
+          label: cleanLabel,
           code: generateRetrievalCode(),
         }));
 

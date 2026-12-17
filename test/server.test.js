@@ -468,6 +468,32 @@ test("7. Workspace isolation: omitting PIN or using wrong workspace token is den
   assert.equal(authRaw.headers.get("x-content-type-options"), "nosniff");
   assert.equal(authRaw.headers.get("x-robots-tag"), "noindex, nofollow");
   assert.equal(await authRaw.text(), wsTextPayload);
+
+  // Workspace file upload requires a distinguishing label/name (400 if omitted; saved & returned when present)
+  const noLabelWsForm = new FormData();
+  noLabelWsForm.append("boxName", "TeamAlpha");
+  noLabelWsForm.append("files", new Blob(["%PDF-1.7\n%%EOF"], { type: "application/pdf" }), "scan_01.pdf");
+  const noLabelWsUpload = await fetch(`${baseUrl}/api/workspaces/upload`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${boxData.workspaceToken}` },
+    body: noLabelWsForm,
+  });
+  assert.equal(noLabelWsUpload.status, 400);
+
+  const labeledWsForm = new FormData();
+  labeledWsForm.append("boxName", "TeamAlpha");
+  labeledWsForm.append("label", "Signed NDA");
+  labeledWsForm.append("files", new Blob(["%PDF-1.7\n%%EOF"], { type: "application/pdf" }), "scan_01.pdf");
+  const labeledWsUpload = await fetch(`${baseUrl}/api/workspaces/upload`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${boxData.workspaceToken}` },
+    body: labeledWsForm,
+  });
+  assert.equal(labeledWsUpload.status, 200);
+  const labeledWsData = await labeledWsUpload.json();
+  assert.equal(labeledWsData.files.length, 2);
+  const uploadedEntry = labeledWsData.files.find((f) => f.name === "scan_01.pdf");
+  assert.equal(uploadedEntry?.label, "Signed NDA");
 });
 
 test("8. CSV export neutralizes formula injection and records admin audit event", async () => {

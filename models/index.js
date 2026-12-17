@@ -4,6 +4,7 @@ const fileSchema = new mongoose.Schema(
   {
     fileId: { type: String, default: "" },
     name: { type: String, default: "" }, // Cleared/redacted when identifying metadata is minimized after expiry
+    label: { type: String, default: "" }, // Optional distinguishing display label (used in Workspace Box file uploads)
     storagePath: { type: String, default: "" },
     url: { type: String, default: "" }, // Legacy public URL or empty for private storage objects
     isPublicLegacy: { type: Boolean, default: false },
