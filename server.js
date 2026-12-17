@@ -2805,19 +2805,46 @@ app.post("/api/box/login", async (req, res) => {
       message: "Login successful",
       boxName: box.boxName,
       workspaceToken,
-      files: (box.files || []).map((f, index) => ({
-        index,
-        fileId: f.fileId || f.code || `f_${index}`,
-        name: f.name,
-        size: f.size,
-        date: f.date,
-        code: f.code,
-      })),
+      files: formatWorkspaceFiles(box.files),
     });
   } catch (error) {
     res.status(500).json({ error: "Login failed" });
   }
 });
+
+function isWorkspaceAuthorized(req, box, rawPin = "") {
+  if (!box) return false;
+  if (verifyWorkspaceToken(req, box.boxName)) return true;
+  if (!rawPin && req.query?.token) {
+    const payload = verifySignedToken(String(req.query.token));
+    if (payload && payload.scope === "workspace_session" && payload.boxName === box.boxName) {
+      return true;
+    }
+  }
+  const pinStr = String(rawPin || "");
+  if (pinStr) {
+    if (box.pinHash && box.pinSalt) {
+      return verifySecret(pinStr, box.pinHash, box.pinSalt);
+    }
+    if (box.pin && box.pin === pinStr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatWorkspaceFiles(boxFiles = []) {
+  return (boxFiles || []).map((f, index) => ({
+    index,
+    fileId: f.fileId || f.code || `f_${index}`,
+    name: f.name,
+    size: f.size,
+    type: f.type || "application/octet-stream",
+    extension: f.extension || "",
+    date: f.date,
+    code: f.code,
+  }));
+}
 
 // Get Workspace files (Strictly requires either workspaceToken or valid PIN—never leaks box when PIN is omitted!)
 app.get("/api/workspaces/:boxName", async (req, res) => {
@@ -2826,31 +2853,14 @@ app.get("/api/workspaces/:boxName", async (req, res) => {
     const box = await Workspace.findOne({ boxName });
     if (!box) return res.status(404).json({ error: "Workspace not found" });
 
-    let authorized = verifyWorkspaceToken(req, boxName);
-    if (!authorized && req.query.pin) {
-      const rawPin = String(req.query.pin);
-      if (box.pinHash && box.pinSalt) {
-        authorized = verifySecret(rawPin, box.pinHash, box.pinSalt);
-      } else if (box.pin && box.pin === rawPin) {
-        authorized = true;
-      }
-    }
-
-    if (!authorized) {
+    if (!isWorkspaceAuthorized(req, box, req.query.pin)) {
       return res.status(401).json({ error: "Workspace authentication required" });
     }
 
     res.json({
       boxName: box.boxName,
       createdAt: box.createdAt,
-      files: (box.files || []).map((f, index) => ({
-        index,
-        fileId: f.fileId || f.code || `f_${index}`,
-        name: f.name,
-        size: f.size,
-        date: f.date,
-        code: f.code,
-      })),
+      files: formatWorkspaceFiles(box.files),
     });
   } catch (error) {
     res.status(500).json({ error: "Fetch error" });
@@ -2864,6 +2874,7 @@ app.post("/api/workspaces/upload", (req, res) => {
     res,
     async (multerErr) => {
       if (multerErr) {
+        await cleanupTempFiles(req.files);
         return res.status(400).json({ error: multerErr.message || "Upload error" });
       }
       try {
@@ -2871,15 +2882,7 @@ app.post("/api/workspaces/upload", (req, res) => {
         const box = await Workspace.findOne({ boxName });
         if (!box) return res.status(404).json({ error: "Workspace not found" });
 
-        let authorized = verifyWorkspaceToken(req, boxName);
-        if (!authorized && pin) {
-          if (box.pinHash && box.pinSalt) {
-            authorized = verifySecret(pin, box.pinHash, box.pinSalt);
-          } else if (box.pin && box.pin === pin) {
-            authorized = true;
-          }
-        }
-        if (!authorized) {
+        if (!isWorkspaceAuthorized(req, box, pin)) {
           return res.status(401).json({ error: "Unauthorized workspace upload" });
         }
 
@@ -2889,7 +2892,11 @@ app.post("/api/workspaces/upload", (req, res) => {
 
         const inspections = [];
         for (const file of req.files) {
-          const check = inspectUploadedFile(file);
+          const headBuffer = await readHeadBytes(file, 65536);
+          const check = inspectUploadedFile({
+            originalname: file.originalname,
+            buffer: headBuffer,
+          });
           if (!check.accepted) {
             return res.status(400).json({ error: check.reason });
           }
@@ -2918,21 +2925,122 @@ app.post("/api/workspaces/upload", (req, res) => {
 
         res.json({
           message: "Files added to workspace",
-          files: box.files.map((f, index) => ({
-            index,
-            fileId: f.fileId || f.code,
-            name: f.name,
-            size: f.size,
-            date: f.date,
-            code: f.code,
-          })),
+          files: formatWorkspaceFiles(box.files),
         });
       } catch (error) {
         console.error("Box Upload Error:", error);
         res.status(500).json({ error: "Failed to save to workspace" });
+      } finally {
+        await cleanupTempFiles(req.files);
       }
     }
   );
+});
+
+// Add plain text (.txt) note to Workspace Box
+app.post("/api/workspaces/text", async (req, res) => {
+  try {
+    const { boxName, pin, name, text } = req.body || {};
+    const cleanBoxName = String(boxName || "").trim();
+    const box = await Workspace.findOne({ boxName: cleanBoxName });
+    if (!box) return res.status(404).json({ error: "Workspace not found" });
+
+    if (!isWorkspaceAuthorized(req, box, pin)) {
+      return res.status(401).json({ error: "Unauthorized workspace request" });
+    }
+
+    const rawLabel = typeof name === "string" ? name.trim().slice(0, 80) : "";
+    if (!rawLabel) {
+      return res.status(400).json({ error: "Please enter a name for this text note." });
+    }
+
+    const rawText = typeof text === "string" ? text : "";
+    if (!rawText || rawText.trim().length === 0) {
+      return res.status(400).json({ error: "Please paste or enter text to save." });
+    }
+
+    const textBuffer = Buffer.from(rawText, "utf8");
+    if (textBuffer.length > MAX_TEXT_SHARE_BYTES) {
+      return res.status(413).json({
+        error: `Text exceeds the ${Math.round(MAX_TEXT_SHARE_BYTES / 1024)} KB UTF-8 limit.`,
+        maxBytes: MAX_TEXT_SHARE_BYTES,
+      });
+    }
+
+    const baseTxtName = sanitizeFilename(rawLabel.replace(/\.txt$/i, "")).slice(0, 60) || "note";
+    const fileName = `${baseTxtName}.txt`;
+    const fileId = `wt_${Date.now()}_${generateHighEntropyToken(6)}`;
+
+    const storedFile = await uploadToFirebasePrivate(
+      {
+        size: textBuffer.length,
+        mimetype: "text/plain; charset=utf-8",
+        buffer: textBuffer,
+      },
+      `ws_${cleanBoxName}`,
+      fileId,
+      {
+        sanitizedName: fileName,
+        extension: ".txt",
+        scanStatus: "passed",
+        forceAttachment: false,
+      }
+    );
+
+    box.files.push({
+      ...storedFile,
+      code: generateRetrievalCode(),
+      date: new Date(),
+    });
+    box.updatedAt = new Date();
+    await box.save();
+
+    return res.status(201).json({
+      message: "Text note saved to workspace",
+      files: formatWorkspaceFiles(box.files),
+    });
+  } catch (error) {
+    console.error("Box Text Save Error:", error);
+    return res.status(500).json({ error: "Failed to save text note to workspace" });
+  }
+});
+
+// Read raw UTF-8 text note from a Workspace Box (Content-Type: text/plain; charset=utf-8, attachment, nosniff, noindex)
+app.all("/api/workspaces/:boxName/files/:code/raw", async (req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return res.status(405).json({ error: "Method not allowed" });
+  }
+  try {
+    const { boxName, code } = req.params;
+    const box = await Workspace.findOne({ boxName });
+    if (!box) return res.status(404).json({ error: "Workspace not found" });
+
+    if (!isWorkspaceAuthorized(req, box, req.query.pin)) {
+      return res.status(401).json({ error: "Workspace authorization required" });
+    }
+
+    const fileObj = (box.files || []).find((f) => f.code === code || f.fileId === code);
+    if (!fileObj) return res.status(404).json({ error: "File not found" });
+
+    const buf = await readStoredObjectBuffer(fileObj);
+    if (!buf) {
+      return res.status(404).json({ error: "Text content is unavailable" });
+    }
+
+    const safeTxtName = sanitizeFilename(fileObj.name || "note.txt").replace(/"/g, "");
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeTxtName}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.setHeader("Cache-Control", "private, no-store");
+
+    if (req.method === "HEAD") {
+      return res.status(200).end();
+    }
+    return res.status(200).send(buf);
+  } catch (error) {
+    return res.status(500).json({ error: "Failed to read workspace text note" });
+  }
 });
 
 // Download a file from a Workspace Box (requires Workspace authorization)
@@ -2942,15 +3050,7 @@ app.get("/api/workspaces/:boxName/files/:code/download", async (req, res) => {
     const box = await Workspace.findOne({ boxName });
     if (!box) return res.status(404).json({ error: "Workspace not found" });
 
-    let authorized = verifyWorkspaceToken(req, boxName);
-    if (!authorized && req.query.token) {
-      const payload = verifySignedToken(String(req.query.token));
-      authorized =
-        Boolean(payload) &&
-        payload.scope === "workspace_session" &&
-        payload.boxName === boxName;
-    }
-    if (!authorized) {
+    if (!isWorkspaceAuthorized(req, box)) {
       return res.status(401).json({ error: "Workspace authorization required" });
     }
 
@@ -2980,15 +3080,7 @@ app.delete("/api/workspaces/:boxName/files/:code", async (req, res) => {
     const box = await Workspace.findOne({ boxName });
     if (!box) return res.status(404).json({ error: "Workspace not found" });
 
-    let authorized = verifyWorkspaceToken(req, boxName);
-    if (!authorized && pin) {
-      if (box.pinHash && box.pinSalt) {
-        authorized = verifySecret(pin, box.pinHash, box.pinSalt);
-      } else if (box.pin && box.pin === pin) {
-        authorized = true;
-      }
-    }
-    if (!authorized) {
+    if (!isWorkspaceAuthorized(req, box, pin)) {
       return res.status(401).json({ error: "Unauthorized: Valid workspace session or PIN required" });
     }
 
@@ -3001,14 +3093,7 @@ app.delete("/api/workspaces/:boxName/files/:code", async (req, res) => {
 
     res.json({
       message: "File deleted from workspace and storage",
-      files: box.files.map((f, index) => ({
-        index,
-        fileId: f.fileId || f.code,
-        name: f.name,
-        size: f.size,
-        date: f.date,
-        code: f.code,
-      })),
+      files: formatWorkspaceFiles(box.files),
     });
   } catch (error) {
     res.status(500).json({ error: "Failed to delete file" });

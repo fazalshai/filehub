@@ -415,6 +415,59 @@ test("7. Workspace isolation: omitting PIN or using wrong workspace token is den
     headers: { Authorization: `Bearer ${boxData.workspaceToken}` },
   });
   assert.equal(authGet.status, 200);
+
+  // Adding a text note to Workspace Box requires auth, valid name, and <= 100 KB UTF-8
+  const unauthText = await fetch(`${baseUrl}/api/workspaces/text`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ boxName: "TeamAlpha", name: "Note", text: "secret" }),
+  });
+  assert.equal(unauthText.status, 401);
+
+  const noNameText = await fetch(`${baseUrl}/api/workspaces/text`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${boxData.workspaceToken}`,
+    },
+    body: JSON.stringify({ boxName: "TeamAlpha", text: "hello world" }),
+  });
+  assert.equal(noNameText.status, 400);
+
+  const wsTextPayload = "Team note\nLine 2\t🚀 مرحبا <script>alert(1)</script>";
+  const saveTextRes = await fetch(`${baseUrl}/api/workspaces/text`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${boxData.workspaceToken}`,
+    },
+    body: JSON.stringify({
+      boxName: "TeamAlpha",
+      name: "Team Checklist",
+      text: wsTextPayload,
+    }),
+  });
+  assert.equal(saveTextRes.status, 201);
+  const saveTextData = await saveTextRes.json();
+  assert.equal(saveTextData.files.length, 1);
+  assert.equal(saveTextData.files[0].name, "Team Checklist.txt");
+  assert.equal(saveTextData.files[0].extension, ".txt");
+
+  // Unauthenticated raw read fails (401); authenticated raw read returns exact UTF-8 & safe headers
+  const unauthRaw = await fetch(
+    `${baseUrl}/api/workspaces/TeamAlpha/files/${encodeURIComponent(saveTextData.files[0].code)}/raw`
+  );
+  assert.equal(unauthRaw.status, 401);
+
+  const authRaw = await fetch(
+    `${baseUrl}/api/workspaces/TeamAlpha/files/${encodeURIComponent(saveTextData.files[0].code)}/raw`,
+    { headers: { Authorization: `Bearer ${boxData.workspaceToken}` } }
+  );
+  assert.equal(authRaw.status, 200);
+  assert.equal(authRaw.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(authRaw.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(authRaw.headers.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(await authRaw.text(), wsTextPayload);
 });
 
 test("8. CSV export neutralizes formula injection and records admin audit event", async () => {
